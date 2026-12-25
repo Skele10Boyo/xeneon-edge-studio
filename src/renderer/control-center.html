@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Xeneon Sovereign — Desktop Control Center</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="cc-body" data-theme="obsidian-ember">
+  <div class="cc-shell">
+    <aside class="cc-nav">
+      <div class="cc-brand">
+        <div class="brand-mark" style="width:38px;height:38px;margin:0;">XS</div>
+        <div>
+          <div style="font-weight:800;font-size:15px;">Xeneon Sovereign</div>
+          <div style="font-size:11px;color:var(--muted);">Zero-iCUE Edge Studio</div>
+        </div>
+      </div>
+      <button class="cc-nav-btn active" data-tab="calibration">◈ Display &amp; OSD Unlocker</button>
+      <button class="cc-nav-btn" data-tab="touch-sonora">✋ Touch Guard &amp; Sonora</button>
+      <button class="cc-nav-btn" data-tab="presets">⚡ Presets &amp; Auto-Switch</button>
+      <button class="cc-nav-btn" data-tab="health">✚ PC Health &amp; Reports</button>
+      <button class="cc-nav-btn" data-tab="macros">⊞ Deck &amp; Macros</button>
+      <button class="cc-nav-btn" data-tab="widgets">🧩 Widget IDE &amp; .icuewidget</button>
+      <button class="cc-nav-btn" data-tab="integrations">⌘ Integrations &amp; CLI</button>
+      <div style="flex:1"></div>
+      <a class="btn primary" href="/cockpit" style="text-align:center;text-decoration:none;">Open Full 2560×720 Cockpit ↗</a>
+    </aside>
+
+    <main class="cc-content">
+      <section class="cc-banner">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong>Live 2560×720 Cockpit Mirror</strong>
+          <span class="badge-chip" id="ccModeBadge">Connecting…</span>
+        </div>
+        <div class="cc-frame-wrap" id="previewWrap">
+          <iframe id="cockpitPreview" src="/cockpit" title="2560x720 Xeneon Edge Preview"></iframe>
+        </div>
+      </section>
+
+      <section id="tabHost"></section>
+    </main>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="./control-center.mjs"></script>
+</body>
+</html>

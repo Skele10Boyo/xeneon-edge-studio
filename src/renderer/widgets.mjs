@@ -1,0 +1,96 @@
+export const DEFAULT_GRID_PAGES = [
+  {
+    id: 'system',
+    label: 'System',
+    icon: '◈',
+    tiles: [
+      { id: 't-hw', widget: 'display-unlocker', col: 4, row: 2 },
+      { id: 't-cpu', widget: 'cpu-matrix', col: 4, row: 1 },
+      { id: 't-gpu', widget: 'gpu-radar', col: 4, row: 1 },
+      { id: 't-health', widget: 'health-score', col: 4, row: 2 },
+      { id: 't-smart', widget: 'smart-storage', col: 4, row: 1 },
+      { id: 't-proc', widget: 'process-watchdog', col: 4, row: 1 },
+      { id: 't-custom', widget: 'custom-slot', col: 4, row: 1 },
+    ],
+  },
+  {
+    id: 'gaming',
+    label: 'Gaming',
+    icon: '⚡',
+    tiles: [
+      { id: 'g-gpu', widget: 'gpu-radar', col: 4, row: 2 },
+      { id: 'g-net', widget: 'network-quality', col: 4, row: 2 },
+      { id: 'g-deck', widget: 'macro-deck', col: 4, row: 2 },
+      { id: 'g-cpu', widget: 'cpu-matrix', col: 4, row: 1 },
+      { id: 'g-obs', widget: 'obs-controller', col: 4, row: 1 },
+      { id: 'g-health', widget: 'health-score', col: 4, row: 1 },
+    ],
+  },
+  {
+    id: 'audio',
+    label: 'Audio',
+    icon: '♫',
+    tiles: [
+      { id: 'a-mixer', widget: 'sonora-mixer', col: 5, row: 2 },
+      { id: 'a-viz', widget: 'audio-viz', col: 4, row: 2 },
+      { id: 'a-deck', widget: 'macro-deck', col: 3, row: 2 },
+      { id: 'a-hw', widget: 'display-unlocker', col: 6, row: 1 },
+      { id: 'a-obs', widget: 'obs-controller', col: 6, row: 1 },
+    ],
+  },
+  {
+    id: 'productivity',
+    label: 'Desk',
+    icon: '◷',
+    tiles: [
+      { id: 'p-clocks', widget: 'world-weather', col: 4, row: 2 },
+      { id: 'p-cal', widget: 'ics-calendar', col: 4, row: 2 },
+      { id: 'p-timer', widget: 'focus-notes', col: 4, row: 2 },
+      { id: 'p-home', widget: 'smart-home', col: 4, row: 1 },
+      { id: 'p-custom', widget: 'custom-slot', col: 4, row: 1 },
+      { id: 'p-health', widget: 'health-score', col: 4, row: 1 },
+    ],
+  },
+  {
+    id: 'deck',
+    label: 'Deck',
+    icon: '⊞',
+    tiles: [
+      { id: 'd-deck', widget: 'macro-deck', col: 8, row: 2 },
+      { id: 'd-home', widget: 'smart-home', col: 4, row: 2 },
+      { id: 'd-hw', widget: 'display-unlocker', col: 6, row: 1 },
+      { id: 'd-obs', widget: 'obs-controller', col: 3, row: 1 },
+      { id: 'd-mixer', widget: 'sonora-mixer', col: 3, row: 1 },
+    ],
+  },
+];
+
+export const WIDGET_CATALOG = [
+  { id: 'display-unlocker', name: 'Xeneon Hardware & OSD Unlocker' },
+  { id: 'cpu-matrix', name: 'CPU & Per-Core Matrix' },
+  { id: 'gpu-radar', name: 'GPU & VRAM Radar' },
+  { id: 'health-score', name: 'PC Health Score & Alerts' },
+  { id: 'smart-storage', name: 'SMART Storage & I/O' },
+  { id: 'network-quality', name: 'Network & Ping/Jitter' },
+  { id: 'process-watchdog', name: 'Process Watchdog' },
+  { id: 'sonora-mixer', name: 'Sonora-Safe Audio Mixer' },
+  { id: 'audio-viz', name: 'Passive Audio Visualizer' },
+  { id: 'macro-deck', name: 'Virtual Stream Deck' },
+  { id: 'obs-controller', name: 'OBS Studio Controller' },
+  { id: 'smart-home', name: 'Home Assistant / Smart Desk' },
+  { id: 'world-weather', name: 'World Clocks & Weather' },
+  { id: 'ics-calendar', name: 'ICS Calendar Agenda' },
+  { id: 'focus-notes', name: 'Focus Timer & Scratchpad' },
+  { id: 'custom-slot', name: 'Custom / .icuewidget Tile' },
+];
+
+export const THEMES = [
+  { id: 'obsidian-ember', label: 'Obsidian Ember' },
+  { id: 'cyber-yellow', label: 'Corsair Cyber Yellow' },
+  { id: 'sonora-champagne', label: 'Sonora Champagne' },
+  { id: 'lcars-tactical', label: 'LCARS Tactical' },
+  { id: 'arctic-daylight', label: 'Arctic Daylight' },
+  { id: 'phosphor-crt', label: 'Phosphor CRT' },
+  { id: 'catppuccin-mocha', label: 'Catppuccin Mocha' },
+  { id: 'custom-studio', label: 'Custom Studio' },
+];
