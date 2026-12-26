@@ -264,6 +264,13 @@ export class PlatformBridge {
   }
 
   async setSessionVolume(sessionId, volume, muted) {
+    if (this.mode === 'win32-native') {
+      return this._rpc('audio_set_session', {
+        id: sessionId,
+        volume: volume !== undefined ? Math.max(0, Math.min(100, Math.round(Number(volume) || 0))) : undefined,
+        muted,
+      });
+    }
     this._virtualAudioState();
     const s = this._audio.sessions.find((item) => item.id === sessionId);
     if (s) {
@@ -271,6 +278,26 @@ export class PlatformBridge {
       if (muted !== undefined) s.muted = Boolean(muted);
     }
     return { ok: true, session: s || null };
+  }
+
+  async sendMediaTransport(action) {
+    const allowed = new Set(['prev', 'toggle', 'next']);
+    if (!allowed.has(action)) throw new Error(`Invalid media action '${action}'`);
+    if (this.mode === 'win32-native') {
+      return this._rpc('media_transport', { action });
+    }
+    this._mediaPlaying = this._mediaPlaying ?? true;
+    if (action === 'toggle') this._mediaPlaying = !this._mediaPlaying;
+    return { ok: true, action, playing: this._mediaPlaying, emulated: true };
+  }
+
+  async terminateProcess(pid) {
+    const num = Number(pid);
+    if (!Number.isInteger(num) || num <= 4) throw new Error(`Refusing invalid or protected PID ${pid}`);
+    if (this.mode === 'win32-native') {
+      return this._rpc('process_terminate', { pid: num });
+    }
+    return { ok: true, pid: num, emulated: true };
   }
 
   async toggleMicMute() {

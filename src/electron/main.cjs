@@ -1,10 +1,37 @@
-const { app, BrowserWindow, Tray, Menu, globalShortcut, screen, ipcMain } = require('electron');
+const { app, BrowserWindow, Tray, Menu, globalShortcut, screen, ipcMain, nativeImage } = require('electron');
 const path = require('node:path');
 
 let server = null;
 let cockpitWin = null;
 let controlWin = null;
 let tray = null;
+
+function createAppIcon() {
+  const size = 32;
+  const buf = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const i = (y * size + x) * 4;
+      const border = x < 3 || y < 3 || x >= size - 3 || y >= size - 3;
+      const innerAccent = (x >= 7 && x < 25 && y >= 13 && y < 19);
+      if (border) {
+        // Gradient amber (#f59e0b) -> cyan (#38bdf8) in BGRA
+        const t = x / (size - 1);
+        buf[i] = Math.round(0x0b * (1 - t) + 0xf8 * t);     // B
+        buf[i + 1] = Math.round(0x9e * (1 - t) + 0xbd * t); // G
+        buf[i + 2] = Math.round(0xf5 * (1 - t) + 0x38 * t); // R
+        buf[i + 3] = 255;                                    // A
+      } else if (innerAccent) {
+        buf[i] = 0x0b; buf[i + 1] = 0x9e; buf[i + 2] = 0xf5; buf[i + 3] = 255;
+      } else {
+        buf[i] = 0x12; buf[i + 1] = 0x0c; buf[i + 2] = 0x09; buf[i + 3] = 255;
+      }
+    }
+  }
+  return nativeImage.createFromBitmap(buf, { width: size, height: size });
+}
+
+let appIcon = null;
 
 function findEdgeDisplay() {
   const displays = screen.getAllDisplays();
@@ -38,6 +65,7 @@ async function createCockpitWindow() {
     height: bounds.height,
     frame: false,
     backgroundColor: '#090c12',
+    icon: appIcon || undefined,
     alwaysOnTop: false,
     skipTaskbar: true,
     focusable: false,
@@ -76,6 +104,7 @@ function openControlCenter() {
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: '#090c12',
+    icon: appIcon || undefined,
     title: 'Xeneon Sovereign — Control Center',
     autoHideMenuBar: true,
     webPreferences: {
@@ -93,6 +122,7 @@ function applyGeometryToWindow(layout) {
 }
 
 app.whenReady().then(async () => {
+  appIcon = createAppIcon();
   const { createXeneonServer } = await import('../server/api-server.mjs');
   server = await createXeneonServer();
 
@@ -101,7 +131,7 @@ app.whenReady().then(async () => {
 
   // Tray
   try {
-    tray = new Tray(path.join(__dirname, '..', 'renderer', 'cockpit.html')); // Placeholder fallback safe
+    tray = new Tray(appIcon);
   } catch {
     tray = null;
   }

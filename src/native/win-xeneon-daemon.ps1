@@ -393,6 +393,18 @@ namespace XeneonSovereignNative {
     [DllImport("user32.dll")] static extern bool PostThreadMessage(uint tid, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string mod);
+    [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    public static bool MediaTransport(string action) {
+      byte vk = 0;
+      if (action == "toggle" || action == "playpause") vk = 0xB3;
+      else if (action == "next") vk = 0xB0;
+      else if (action == "prev") vk = 0xB1;
+      else return false;
+      keybd_event(vk, 0, 0, UIntPtr.Zero);
+      keybd_event(vk, 0, 2, UIntPtr.Zero);
+      return true;
+    }
 
     delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
     static Thread _guardThread;
@@ -515,7 +527,59 @@ namespace XeneonSovereignNative {
   [Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
   interface IAudioMeterInformation { int GetPeakValue(out float peak); }
 
+  [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionManager2 {
+    int GetAudioSessionControl(ref Guid guid, uint flags, out IntPtr ctrl);
+    int GetSimpleAudioVolume(ref Guid guid, uint flags, out ISimpleAudioVolume vol);
+    int GetSessionEnumerator(out IAudioSessionEnumerator enumerator);
+  }
+  [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionEnumerator {
+    int GetCount(out int count);
+    int GetSession(int idx, out IAudioSessionControl ctrl);
+  }
+  [Guid("F4B1A599-7266-4319-A8CA-E70ACB11E8CD"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionControl {
+    int GetState(out int state);
+    int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string name);
+    int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string name, ref Guid ctx);
+    int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string path);
+    int SetIconPath([MarshalAs(UnmanagedType.LPWStr)] string path, ref Guid ctx);
+    int GetGroupingParam(out Guid param);
+    int SetGroupingParam(ref Guid param, ref Guid ctx);
+    int RegisterAudioSessionNotification(IntPtr n);
+    int UnregisterAudioSessionNotification(IntPtr n);
+  }
+  [Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionControl2 {
+    int GetState(out int state);
+    int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string name);
+    int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string name, ref Guid ctx);
+    int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string path);
+    int SetIconPath([MarshalAs(UnmanagedType.LPWStr)] string path, ref Guid ctx);
+    int GetGroupingParam(out Guid param);
+    int SetGroupingParam(ref Guid param, ref Guid ctx);
+    int RegisterAudioSessionNotification(IntPtr n);
+    int UnregisterAudioSessionNotification(IntPtr n);
+    int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    int GetProcessId(out uint pid);
+    int IsSystemSoundsSession();
+    int SetDuckingPreference(bool optOut);
+  }
+  [Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface ISimpleAudioVolume {
+    int SetMasterVolume(float lvl, ref Guid ctx);
+    int GetMasterVolume(out float lvl);
+    int SetMute(bool mute, ref Guid ctx);
+    int GetMute(out bool mute);
+  }
+
   public static class PassiveAudio {
+    static string Esc(string s) {
+      return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
+    }
+
     static string ReadFriendlyName(IMMDevice dev) {
       try {
         IPropertyStore ps;
@@ -544,9 +608,81 @@ namespace XeneonSovereignNative {
       bool sonoraDsp = name.IndexOf("Sonora", StringComparison.OrdinalIgnoreCase) >= 0 ||
                        name.IndexOf("VB-Audio", StringComparison.OrdinalIgnoreCase) >= 0;
       return string.Format("{{\"name\":\"{0}\",\"id\":\"{1}\",\"volume\":{2},\"muted\":{3},\"peak\":{4},\"sonoraDspActive\":{5}}}",
-        name.Replace("\\", "\\\\").Replace("\"", "\\\""),
-        id.Replace("\\", "\\\\").Replace("\"", "\\\""),
+        Esc(name), Esc(id),
         Math.Round(lvl * 100), mute ? "true" : "false", Math.Round(peak, 3), sonoraDsp ? "true" : "false");
+    }
+
+    public static string GetActiveSessionsJson() {
+      var sb = new StringBuilder("[");
+      try {
+        var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+        IMMDevice dev; en.GetDefaultAudioEndpoint(0, 1, out dev);
+        Guid mgrId = typeof(IAudioSessionManager2).GUID;
+        object mo; dev.Activate(ref mgrId, 23, IntPtr.Zero, out mo);
+        var mgr = (IAudioSessionManager2)mo;
+        IAudioSessionEnumerator se;
+        mgr.GetSessionEnumerator(out se);
+        int count = 0; se.GetCount(out count);
+        bool first = true;
+        for (int i = 0; i < count; i++) {
+          try {
+            IAudioSessionControl c; se.GetSession(i, out c);
+            var c2 = c as IAudioSessionControl2;
+            var sv = c as ISimpleAudioVolume;
+            if (c2 == null || sv == null) continue;
+            uint pid = 0; c2.GetProcessId(out pid);
+            string sid = ""; c2.GetSessionInstanceIdentifier(out sid);
+            string name = "System Sounds";
+            if (pid != 0) {
+              try { name = Process.GetProcessById((int)pid).ProcessName; } catch { continue; }
+            }
+            float vol = 1f; bool mute = false;
+            sv.GetMasterVolume(out vol); sv.GetMute(out mute);
+            bool isSonora = name.IndexOf("Sonora", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!first) sb.Append(",");
+            first = false;
+            sb.AppendFormat("{{\"id\":\"{0}\",\"pid\":{1},\"name\":\"{2}\",\"volume\":{3},\"muted\":{4},\"isSonora\":{5}}}",
+              Esc(string.IsNullOrEmpty(sid) ? name : sid), pid, Esc(name), Math.Round(vol * 100), mute ? "true" : "false", isSonora ? "true" : "false");
+          } catch { }
+        }
+      } catch { }
+      sb.Append("]");
+      return sb.ToString();
+    }
+
+    public static bool SetSessionVolume(string idOrName, int percent, int muteFlag) {
+      var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+      IMMDevice dev; en.GetDefaultAudioEndpoint(0, 1, out dev);
+      Guid mgrId = typeof(IAudioSessionManager2).GUID;
+      object mo; dev.Activate(ref mgrId, 23, IntPtr.Zero, out mo);
+      var mgr = (IAudioSessionManager2)mo;
+      IAudioSessionEnumerator se;
+      mgr.GetSessionEnumerator(out se);
+      int count = 0; se.GetCount(out count);
+      bool updated = false;
+      Guid ctx = Guid.Empty;
+      for (int i = 0; i < count; i++) {
+        try {
+          IAudioSessionControl c; se.GetSession(i, out c);
+          var c2 = c as IAudioSessionControl2;
+          var sv = c as ISimpleAudioVolume;
+          if (c2 == null || sv == null) continue;
+          uint pid = 0; c2.GetProcessId(out pid);
+          string sid = ""; c2.GetSessionInstanceIdentifier(out sid);
+          string name = pid == 0 ? "System Sounds" : "";
+          if (pid != 0) {
+            try { name = Process.GetProcessById((int)pid).ProcessName; } catch { continue; }
+          }
+          if (string.Equals(sid, idOrName, StringComparison.OrdinalIgnoreCase) ||
+              string.Equals(name, idOrName, StringComparison.OrdinalIgnoreCase) ||
+              pid.ToString() == idOrName) {
+            if (percent >= 0) sv.SetMasterVolume(Math.Max(0f, Math.Min(1f, percent / 100f)), ref ctx);
+            if (muteFlag == 0 || muteFlag == 1) sv.SetMute(muteFlag == 1, ref ctx);
+            updated = true;
+          }
+        } catch { }
+      }
+      return updated;
     }
 
     public static bool SetMasterVolume(int percent) {
@@ -732,7 +868,27 @@ function Invoke-RpcMethod([string]$Method, $Params) {
     }
     'audio_get_sessions' {
       $summary = [XeneonSovereignNative.PassiveAudio]::GetDefaultEndpointSummary() | ConvertFrom-Json
-      return @{ default = $summary; sessions = @() }
+      $sessions = [XeneonSovereignNative.PassiveAudio]::GetActiveSessionsJson() | ConvertFrom-Json
+      return @{ default = $summary; sessions = @($sessions) }
+    }
+    'audio_set_session' {
+      $vol = if ($null -ne $Params.volume) { [int]$Params.volume } else { -1 }
+      $muteFlag = if ($null -ne $Params.muted) { if ([bool]$Params.muted) { 1 } else { 0 } } else { -1 }
+      return @{ ok = [XeneonSovereignNative.PassiveAudio]::SetSessionVolume([string]$Params.id, $vol, $muteFlag) }
+    }
+    'media_transport' {
+      return @{ ok = [XeneonSovereignNative.WindowAndTouchGuard]::MediaTransport([string]$Params.action) }
+    }
+    'process_terminate' {
+      $targetPid = [int]$Params.pid
+      if ($targetPid -le 4) { throw "Refusing to terminate protected system PID $targetPid" }
+      $proc = Get-Process -Id $targetPid -ErrorAction Stop
+      $blocked = @('csrss', 'lsass', 'wininit', 'services', 'svchost', 'explorer', 'smss', 'winlogon')
+      if ($blocked -contains $proc.ProcessName.ToLowerInvariant()) {
+        throw "Refusing to terminate protected Windows process '$($proc.ProcessName)'"
+      }
+      Stop-Process -Id $targetPid -Force -ErrorAction Stop
+      return @{ ok = $true; terminated = $proc.ProcessName; pid = $targetPid }
     }
     'audio_set_master_volume' {
       return @{ ok = [XeneonSovereignNative.PassiveAudio]::SetMasterVolume([int]$Params.volume) }

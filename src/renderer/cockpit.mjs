@@ -212,8 +212,8 @@ function widgetHtml(widgetId, rowSpan = 2) {
         <div class="tile-hdr"><span class="tile-title">Process Watchdog</span><span class="tile-meta">Top ${(t.processes || []).length}</span></div>
         <div class="tile-body" style="overflow-y:auto;">
           <table class="mini-table">
-            <thead><tr><th>Process</th><th style="text-align:right">CPU%</th><th style="text-align:right">RAM</th></tr></thead>
-            <tbody>${(t.processes || []).slice(0, 4).map((p) => `<tr><td>${p.name}</td><td class="num">${p.cpuPct ?? '-'}</td><td class="num">${Math.round(p.ramMb || 0)}M</td></tr>`).join('')}</tbody>
+            <thead><tr><th>Process</th><th style="text-align:right">CPU%</th><th style="text-align:right">RAM</th><th></th></tr></thead>
+            <tbody>${(t.processes || []).slice(0, 4).map((p) => `<tr><td>${p.name}</td><td class="num">${p.cpuPct ?? '-'}</td><td class="num">${Math.round(p.ramMb || 0)}M</td><td style="text-align:right"><button class="btn danger" style="min-height:22px;padding:1px 6px;font-size:10px;" data-proc-end="${p.pid}" data-proc-name="${p.name}">End</button></td></tr>`).join('')}</tbody>
           </table>
         </div>`;
 
@@ -234,7 +234,14 @@ function widgetHtml(widgetId, rowSpan = 2) {
         <div class="tile-hdr"><span class="tile-title">Passive Stereo Visualizer</span><button class="btn" style="min-height:24px;padding:2px 8px;font-size:10px;" data-action="cycle-viz">${state.vizMode.toUpperCase()}</button></div>
         <div class="tile-body">
           <canvas class="viz-canvas" id="passiveVizCanvas"></canvas>
-          <div class="kv-row"><span class="sub-num">${t.media?.title || 'No Media'}</span><span class="tile-meta">${t.media?.artist || ''}</span></div>
+          <div class="kv-row">
+            <span class="sub-num" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t.media?.title || 'No Media'}</span>
+            <div style="display:flex;gap:4px;flex-shrink:0;">
+              <button class="btn" style="min-height:26px;padding:2px 8px;" data-media="prev" title="Previous">⏮</button>
+              <button class="btn primary" style="min-height:26px;padding:2px 8px;" data-media="toggle" title="Play/Pause">⏯</button>
+              <button class="btn" style="min-height:26px;padding:2px 8px;" data-media="next" title="Next">⏭</button>
+            </div>
+          </div>
         </div>`;
 
     case 'macro-deck': {
@@ -424,6 +431,30 @@ function bindTileHandlers() {
   });
   document.querySelectorAll('[data-audio-mic]').forEach((btn) => {
     btn.onclick = async () => { await api('POST', '/api/audio', { action: 'mic-mute' }); await refreshStatus(); };
+  });
+  document.querySelectorAll('[data-media]').forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await api('POST', '/api/media', { action: btn.dataset.media });
+        toast(`Media: ${btn.dataset.media}`);
+      } catch (e) { toast(e.message); }
+    };
+  });
+  document.querySelectorAll('[data-proc-end]').forEach((btn) => {
+    btn.onclick = async () => {
+      const name = btn.dataset.procName || 'process';
+      const pid = Number(btn.dataset.procEnd);
+      if (btn.dataset.armed !== '1') {
+        btn.dataset.armed = '1';
+        btn.textContent = 'Confirm';
+        setTimeout(() => { if (btn.isConnected) { btn.dataset.armed = '0'; btn.textContent = 'End'; } }, 3500);
+        return;
+      }
+      try {
+        await api('POST', '/api/processes/terminate', { pid });
+        toast(`Requested end: ${name} (${pid})`);
+      } catch (e) { toast(e.message); }
+    };
   });
   document.querySelectorAll('[data-action="export-report"]').forEach((b) => b.onclick = downloadHealthReport);
   document.querySelectorAll('[data-action="dock-sonora"]').forEach((b) => b.onclick = dockSonora);

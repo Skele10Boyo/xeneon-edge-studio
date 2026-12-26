@@ -387,6 +387,18 @@ export async function createXeneonServer(opts = {}) {
           return sendJson(res, 400, { ok: false, error: 'Unknown audio action' });
         }
 
+        if (req.method === 'POST' && pathname === '/api/media') {
+          const body = await readBody(req);
+          const out = await bridge.sendMediaTransport(body.action || 'toggle');
+          return sendJson(res, 200, { ok: true, data: out });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/processes/terminate') {
+          const body = await readBody(req);
+          const out = await bridge.terminateProcess(body.pid);
+          return sendJson(res, 200, { ok: true, data: out });
+        }
+
         if (req.method === 'GET' && pathname === '/api/macros') {
           return sendJson(res, 200, { ok: true, data: macros.getPages() });
         }

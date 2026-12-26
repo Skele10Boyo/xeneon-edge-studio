@@ -110,4 +110,5 @@ try {
 } finally {
   chrome.kill();
   await srv.close();
+  fs.rmSync(TMP_DATA, { recursive: true, force: true });
 }
