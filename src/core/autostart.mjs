@@ -1,0 +1,63 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const ENTRY_NAME = 'Edge Studio.cmd';
+
+/**
+ * "Start with Windows" via a small .cmd in the per-user Startup folder.
+ * No registry writes and no admin rights; deleting the file fully undoes it.
+ */
+export function defaultStartupDir() {
+  const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  return path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
+}
+
+export function defaultLauncher() {
+  // Packaged Electron build → the .exe itself; source checkout → the launcher batch file.
+  if (process.versions.electron && !process.defaultApp) return process.execPath;
+  return path.join(REPO_ROOT, 'Launch-Edge-Studio.bat');
+}
+
+export class AutostartManager {
+  constructor(opts = {}) {
+    this.startupDir = opts.startupDir || defaultStartupDir();
+    this.launcher = opts.launcher || defaultLauncher();
+    this.supported = opts.supported ?? (process.platform === 'win32');
+  }
+
+  get entryPath() {
+    return path.join(this.startupDir, ENTRY_NAME);
+  }
+
+  status() {
+    return {
+      supported: this.supported,
+      enabled: this.supported && fs.existsSync(this.entryPath),
+      entryPath: this.entryPath,
+      launcher: this.launcher,
+    };
+  }
+
+  setEnabled(enabled) {
+    if (!this.supported) throw new Error('Start with Windows is only available on Windows');
+    if (enabled) {
+      if (/["\r\n%]/.test(this.launcher)) throw new Error('Launcher path contains unsupported characters');
+      fs.mkdirSync(this.startupDir, { recursive: true });
+      const body = [
+        '@echo off',
+        'rem Created by Edge Studio (Settings > Start with Windows). Delete this file to disable.',
+        `cd /d "${path.dirname(this.launcher)}"`,
+        `start "" /min "${this.launcher}"`,
+        '',
+      ].join('\r\n');
+      fs.writeFileSync(this.entryPath, body);
+    } else if (fs.existsSync(this.entryPath)) {
+      fs.unlinkSync(this.entryPath);
+    }
+    return this.status();
+  }
+}

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Xeneon Sovereign — Persistent Windows 11 Native Hardware, Touch & Telemetry Daemon.
+  Edge Studio — Persistent Windows 11 Native Hardware, Touch & Telemetry Daemon.
   Compiles an in-memory C# Win32/COM bridge ONCE at startup (zero node-gyp, zero .exe install)
   and serves newline-delimited JSON-RPC over stdin/stdout (<3 ms dispatch latency).
 
@@ -27,7 +27,7 @@ using System.Text;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
-namespace XeneonSovereignNative {
+namespace EdgeStudioNative {
   [StructLayout(LayoutKind.Sequential)]
   public struct GUID {
     public uint Data1; public ushort Data2; public ushort Data3;
@@ -231,11 +231,11 @@ namespace XeneonSovereignNative {
     public static byte[] TransactHid(byte[] txFrame, int timeoutMs) {
       string path = FindHidPath(XENEON_VID, XENEON_PID, XENEON_USAGE_PAGE);
       if (path == null) throw new InvalidOperationException("Corsair Xeneon Edge HID (1b1c:1d0d FF1B) not found");
-      using (var mtx = new Mutex(false, "Global\\XeneonSovereignHardwareLock")) {
+      using (var mtx = new Mutex(false, "Global\\EdgeStudioHardwareLock")) {
         bool locked = false;
         try {
           try { locked = mtx.WaitOne(5000); } catch (AbandonedMutexException) { locked = true; }
-          if (!locked) throw new TimeoutException("Hardware lock busy (another Xeneon Sovereign writer active)");
+          if (!locked) throw new TimeoutException("Hardware lock busy (another Edge Studio writer active)");
           IntPtr h = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
           if (h == new IntPtr(-1)) throw new IOException("Cannot open HID control handle (is iCUE holding it?) err=" + Marshal.GetLastWin32Error());
           try {
@@ -707,6 +707,18 @@ namespace XeneonSovereignNative {
       v.SetMute(!cur, ref ctx);
       return !cur;
     }
+
+    public static bool ToggleMasterMute() {
+      var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+      IMMDevice dev; en.GetDefaultAudioEndpoint(0, 1, out dev);
+      Guid volId = typeof(IAudioEndpointVolume).GUID;
+      object vo; dev.Activate(ref volId, 23, IntPtr.Zero, out vo);
+      var v = (IAudioEndpointVolume)vo;
+      bool cur = false; v.GetMute(out cur);
+      Guid ctx = Guid.Empty;
+      v.SetMute(!cur, ref ctx);
+      return !cur;
+    }
   }
 }
 '@
@@ -732,6 +744,97 @@ function Get-DigimonStatus {
   }
 }
 
+# ---------------------------------------------------------------------------
+# Optional sensor source: LibreHardwareMonitor / OpenHardwareMonitor WMI.
+# If LHM is running (Options > "Run on Windows startup" + WMI enabled by default),
+# real CPU package temperature, fan RPMs and non-NVIDIA GPU data become available.
+# ---------------------------------------------------------------------------
+function Get-HardwareSensors {
+  foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
+    try {
+      $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop
+    } catch { continue }
+    if (-not $sensors) { continue }
+    $cpuTemp = $sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Identifier -match '/(amdcpu|intelcpu)/' -and $_.Name -match 'Package|Tctl|Tdie|Core Average|CPU Total' } | Select-Object -First 1
+    $fans = @($sensors | Where-Object { $_.SensorType -eq 'Fan' -and $_.Value -gt 0 } | Select-Object -First 8 | ForEach-Object { @{ name = $_.Name; rpm = [int]$_.Value } })
+    $gpuLoad = $sensors | Where-Object { $_.SensorType -eq 'Load' -and $_.Identifier -match '/gpu' -and $_.Name -eq 'GPU Core' } | Select-Object -First 1
+    $gpuTemp = $sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Identifier -match '/gpu' -and $_.Name -match 'GPU Core|GPU Hot Spot' } | Select-Object -First 1
+    $gpuPower = $sensors | Where-Object { $_.SensorType -eq 'Power' -and $_.Identifier -match '/gpu' -and $_.Name -match 'GPU Package|GPU Power|GPU Core' } | Select-Object -First 1
+    return @{
+      source = ($ns -replace 'root/', '')
+      cpuTempC = if ($cpuTemp) { [math]::Round([double]$cpuTemp.Value, 1) } else { $null }
+      fans = $fans
+      gpu = if ($gpuLoad -or $gpuTemp) { @{ loadPct = if ($gpuLoad) { [math]::Round([double]$gpuLoad.Value, 1) } else { $null }; tempC = if ($gpuTemp) { [math]::Round([double]$gpuTemp.Value, 1) } else { $null }; powerW = if ($gpuPower) { [math]::Round([double]$gpuPower.Value, 1) } else { $null } } } else { $null }
+    }
+  }
+  return @{ source = $null; cpuTempC = $null; fans = @(); gpu = $null }
+}
+
+# ---------------------------------------------------------------------------
+# Now Playing via the Windows media session API (same source as the volume flyout):
+# works with Spotify, browsers, Apple Music, foobar2000, etc. Read-only.
+# ---------------------------------------------------------------------------
+$script:MediaReady = $false
+$script:MediaManager = $null
+$script:AsTaskGeneric = $null
+function Initialize-MediaSession {
+  if ($script:MediaReady) { return $true }
+  try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $script:AsTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+    [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime] | Out-Null
+    $script:MediaManager = Wait-WinRt ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+    $script:MediaReady = [bool]$script:MediaManager
+  } catch { $script:MediaReady = $false }
+  return $script:MediaReady
+}
+function Wait-WinRt($Operation, [Type]$ResultType) {
+  $task = $script:AsTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
+  if (-not $task.Wait(1500)) { throw 'WinRT call timed out' }
+  return $task.Result
+}
+function Get-NowPlaying {
+  if (-not (Initialize-MediaSession)) { return $null }
+  try {
+    $session = $script:MediaManager.GetCurrentSession()
+    if (-not $session) { return $null }
+    $props = Wait-WinRt ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+    $info = $session.GetPlaybackInfo()
+    $tl = $session.GetTimelineProperties()
+    return @{
+      title = [string]$props.Title
+      artist = [string]$props.Artist
+      album = [string]$props.AlbumTitle
+      app = [string]$session.SourceAppUserModelId
+      playing = ([string]$info.PlaybackStatus -eq 'Playing')
+      positionSec = [int]$tl.Position.TotalSeconds
+      durationSec = [int]$tl.EndTime.TotalSeconds
+      hasArtwork = [bool]$props.Thumbnail
+    }
+  } catch { return $null }
+}
+function Get-NowPlayingArtwork {
+  if (-not (Initialize-MediaSession)) { return @{ base64 = $null } }
+  try {
+    $session = $script:MediaManager.GetCurrentSession()
+    if (-not $session) { return @{ base64 = $null } }
+    $props = Wait-WinRt ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+    if (-not $props.Thumbnail) { return @{ base64 = $null } }
+    $stream = Wait-WinRt ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+    $size = [uint32]$stream.Size
+    if ($size -le 0 -or $size -gt 4MB) { return @{ base64 = $null } }
+    $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
+    Wait-WinRt ($reader.LoadAsync($size)) ([uint32]) | Out-Null
+    $bytes = New-Object byte[] $size
+    $reader.ReadBytes($bytes)
+    $mime = if ($stream.ContentType) { [string]$stream.ContentType } else { 'image/png' }
+    return @{ base64 = [Convert]::ToBase64String($bytes); mime = $mime }
+  } catch { return @{ base64 = $null } }
+}
+
+$script:DiskCache = $null
+$script:DiskCacheAt = [datetime]::MinValue
+
 function Get-TelemetrySnapshot {
   $cpuLoad = 0
   try { $cpuLoad = [int](Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average } catch {}
@@ -742,6 +845,7 @@ function Get-TelemetrySnapshot {
   $ramUsedPct = if ($ramTotalGb -gt 0) { [math]::Round((($ramTotalGb - $ramFreeGb) / $ramTotalGb) * 100, 1) } else { 0 }
 
   $disks = @()
+  if ($script:DiskCache -and ((Get-Date) - $script:DiskCacheAt).TotalSeconds -lt 30) { $disks = $script:DiskCache } else {
   try {
     Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
       $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
@@ -756,6 +860,25 @@ function Get-TelemetrySnapshot {
       }
     }
   } catch {}
+  $script:DiskCache = $disks
+  $script:DiskCacheAt = Get-Date
+  }
+
+  $systemVolume = $null
+  try {
+    $vol = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($env:SystemDrive)'"
+    if ($vol -and $vol.Size -gt 0) {
+      $systemVolume = @{ freePct = [math]::Round(($vol.FreeSpace / $vol.Size) * 100, 1); usedGb = [math]::Round(($vol.Size - $vol.FreeSpace) / 1GB, 1) }
+    }
+  } catch {}
+
+  $net = $null
+  try {
+    $stats = Get-NetAdapterStatistics -ErrorAction Stop
+    $net = @{ rxBytes = [double]($stats | Measure-Object -Property ReceivedBytes -Sum).Sum; txBytes = [double]($stats | Measure-Object -Property SentBytes -Sum).Sum }
+  } catch {}
+
+  $sensors = Get-HardwareSensors
 
   $gpus = @()
   if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
@@ -777,6 +900,11 @@ function Get-TelemetrySnapshot {
       }
     } catch {}
   }
+  if ($gpus.Count -eq 0 -and $sensors.gpu) {
+    $gpuName = 'GPU'
+    try { $gpuName = (Get-CimInstance Win32_VideoController | Select-Object -First 1).Name } catch {}
+    $gpus += @{ name = $gpuName; loadPct = $sensors.gpu.loadPct; tempC = $sensors.gpu.tempC; powerW = $sensors.gpu.powerW; vramUsedMb = $null; vramTotalMb = $null; fanPct = $null }
+  }
 
   $procs = @()
   try {
@@ -792,18 +920,22 @@ function Get-TelemetrySnapshot {
 
   $sonoraRunning = [bool](Get-Process -Name 'Sonora' -ErrorAction SilentlyContinue)
   $audioJson = '{}'
-  try { $audioJson = [XeneonSovereignNative.PassiveAudio]::GetDefaultEndpointSummary() } catch {}
+  try { $audioJson = [EdgeStudioNative.PassiveAudio]::GetDefaultEndpointSummary() } catch {}
   $audioObj = $audioJson | ConvertFrom-Json
 
   return @{
     platform = 'win32'
     cpu = @{ loadPct = $cpuLoad }
     memory = @{ usedPct = $ramUsedPct; totalGb = $ramTotalGb; usedGb = [math]::Round($ramTotalGb - $ramFreeGb, 2) }
-    gpus = $gpus
-    disks = $disks
+    gpus = @($gpus)
+    disks = @($disks)
+    systemVolume = $systemVolume
+    net = $net
+    sensors = $sensors
+    media = Get-NowPlaying
     processes = $procs
-    foregroundExe = [XeneonSovereignNative.WindowAndTouchGuard]::GetForegroundProcessName()
-    idleMs = [XeneonSovereignNative.WindowAndTouchGuard]::GetIdleMs()
+    foregroundExe = [EdgeStudioNative.WindowAndTouchGuard]::GetForegroundProcessName()
+    idleMs = [EdgeStudioNative.WindowAndTouchGuard]::GetIdleMs()
     sonora = @{
       running = $sonoraRunning
       dspActive = [bool]$audioObj.sonoraDspActive
@@ -821,30 +953,30 @@ if ($SelfTest) {
 function Invoke-RpcMethod([string]$Method, $Params) {
   switch ($Method) {
     'hid_probe' {
-      $p = [XeneonSovereignNative.HidAndDdc]::FindHidPath(0x1B1C, 0x1D0D, 0xFF1B)
-      $tp = [XeneonSovereignNative.HidAndDdc]::FindHidPath(0x27C0, 0x0859, 0)
+      $p = [EdgeStudioNative.HidAndDdc]::FindHidPath(0x1B1C, 0x1D0D, 0xFF1B)
+      $tp = [EdgeStudioNative.HidAndDdc]::FindHidPath(0x27C0, 0x0859, 0)
       $icue = [bool](Get-Process -Name 'iCUE' -ErrorAction SilentlyContinue)
-      return @{ hidConnected = [bool]$p; hidPath = $p; touchConnected = [bool]$tp; ddcConnected = [bool]([XeneonSovereignNative.HidAndDdc]::FindEdgeMonitorGdiDevice()); icueRunning = $icue; mode = 'win32-native' }
+      return @{ hidConnected = [bool]$p; hidPath = $p; touchConnected = [bool]$tp; ddcConnected = [bool]([EdgeStudioNative.HidAndDdc]::FindEdgeMonitorGdiDevice()); icueRunning = $icue; mode = 'win32-native' }
     }
     'hid_transact' {
       $tx = [Convert]::FromBase64String([string]$Params.frameBase64)
       $tout = if ($null -ne $Params.timeoutMs) { [int]$Params.timeoutMs } else { 3000 }
-      $rx = [XeneonSovereignNative.HidAndDdc]::TransactHid($tx, $tout)
+      $rx = [EdgeStudioNative.HidAndDdc]::TransactHid($tx, $tout)
       return @{ frameBase64 = [Convert]::ToBase64String($rx) }
     }
     'ddc_read' {
-      $r = [XeneonSovereignNative.HidAndDdc]::ReadVcp([byte]$Params.code)
+      $r = [EdgeStudioNative.HidAndDdc]::ReadVcp([byte]$Params.code)
       return @{ current = $r[0]; max = $r[1] }
     }
     'ddc_write' {
-      $ok = [XeneonSovereignNative.HidAndDdc]::WriteVcp([byte]$Params.code, [uint32]$Params.value)
+      $ok = [EdgeStudioNative.HidAndDdc]::WriteVcp([byte]$Params.code, [uint32]$Params.value)
       return @{ ok = $ok }
     }
     'ddc_capabilities' {
-      return @{ capabilities = [XeneonSovereignNative.HidAndDdc]::ReadCapabilities() }
+      return @{ capabilities = [EdgeStudioNative.HidAndDdc]::ReadCapabilities() }
     }
     'display_set_rotation' {
-      return @{ ok = [XeneonSovereignNative.HidAndDdc]::SetDisplayRotation([uint32]$Params.degrees) }
+      return @{ ok = [EdgeStudioNative.HidAndDdc]::SetDisplayRotation([uint32]$Params.degrees) }
     }
     'icue_status' {
       $p = Get-Process -Name 'iCUE' -ErrorAction SilentlyContinue
@@ -855,29 +987,29 @@ function Invoke-RpcMethod([string]$Method, $Params) {
       return @{ ok = $true }
     }
     'touch_set_noactivate' {
-      return @{ ok = [XeneonSovereignNative.WindowAndTouchGuard]::SetNoActivate([long]$Params.hwnd, [bool]$Params.enable) }
+      return @{ ok = [EdgeStudioNative.WindowAndTouchGuard]::SetNoActivate([long]$Params.hwnd, [bool]$Params.enable) }
     }
     'touch_set_cursor_guard' {
       $r = $Params.rect
-      return @{ active = [XeneonSovereignNative.WindowAndTouchGuard]::SetCursorGuard([bool]$Params.enable, [int]$r.left, [int]$r.top, [int]$r.right, [int]$r.bottom) }
+      return @{ active = [EdgeStudioNative.WindowAndTouchGuard]::SetCursorGuard([bool]$Params.enable, [int]$r.left, [int]$r.top, [int]$r.right, [int]$r.bottom) }
     }
     'touch_inspect_digimon' { return Get-DigimonStatus }
     'window_snap_external' {
-      $ok = [XeneonSovereignNative.WindowAndTouchGuard]::SnapProcessWindow([string]$Params.processName, [int]$Params.x, [int]$Params.y, [int]$Params.width, [int]$Params.height)
+      $ok = [EdgeStudioNative.WindowAndTouchGuard]::SnapProcessWindow([string]$Params.processName, [int]$Params.x, [int]$Params.y, [int]$Params.width, [int]$Params.height)
       return @{ ok = $ok }
     }
     'audio_get_sessions' {
-      $summary = [XeneonSovereignNative.PassiveAudio]::GetDefaultEndpointSummary() | ConvertFrom-Json
-      $sessions = [XeneonSovereignNative.PassiveAudio]::GetActiveSessionsJson() | ConvertFrom-Json
+      $summary = [EdgeStudioNative.PassiveAudio]::GetDefaultEndpointSummary() | ConvertFrom-Json
+      $sessions = [EdgeStudioNative.PassiveAudio]::GetActiveSessionsJson() | ConvertFrom-Json
       return @{ default = $summary; sessions = @($sessions) }
     }
     'audio_set_session' {
       $vol = if ($null -ne $Params.volume) { [int]$Params.volume } else { -1 }
       $muteFlag = if ($null -ne $Params.muted) { if ([bool]$Params.muted) { 1 } else { 0 } } else { -1 }
-      return @{ ok = [XeneonSovereignNative.PassiveAudio]::SetSessionVolume([string]$Params.id, $vol, $muteFlag) }
+      return @{ ok = [EdgeStudioNative.PassiveAudio]::SetSessionVolume([string]$Params.id, $vol, $muteFlag) }
     }
     'media_transport' {
-      return @{ ok = [XeneonSovereignNative.WindowAndTouchGuard]::MediaTransport([string]$Params.action) }
+      return @{ ok = [EdgeStudioNative.WindowAndTouchGuard]::MediaTransport([string]$Params.action) }
     }
     'process_terminate' {
       $targetPid = [int]$Params.pid
@@ -891,12 +1023,17 @@ function Invoke-RpcMethod([string]$Method, $Params) {
       return @{ ok = $true; terminated = $proc.ProcessName; pid = $targetPid }
     }
     'audio_set_master_volume' {
-      return @{ ok = [XeneonSovereignNative.PassiveAudio]::SetMasterVolume([int]$Params.volume) }
+      return @{ ok = [EdgeStudioNative.PassiveAudio]::SetMasterVolume([int]$Params.volume) }
     }
     'audio_toggle_mic_mute' {
-      return @{ muted = [XeneonSovereignNative.PassiveAudio]::ToggleMicMute() }
+      return @{ muted = [EdgeStudioNative.PassiveAudio]::ToggleMicMute() }
+    }
+    'audio_toggle_master_mute' {
+      return @{ muted = [EdgeStudioNative.PassiveAudio]::ToggleMasterMute() }
     }
     'telemetry_snapshot' { return Get-TelemetrySnapshot }
+    'media_now_playing' { return Get-NowPlaying }
+    'media_artwork' { return Get-NowPlayingArtwork }
     default { throw "Unknown RPC method: $Method" }
   }
 }

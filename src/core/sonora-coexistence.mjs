@@ -1,5 +1,5 @@
 /**
- * Sonora coexistence coordinator — keeps Xeneon Sovereign 100% standalone
+ * Sonora coexistence coordinator — keeps Edge Studio 100% standalone
  * while ensuring zero port, hotkey, audio-endpoint, or display-space collisions
  * with Skele10Boyo/sonora (Electron 35, port 3000, Ctrl+Shift+G, Sonora DSP Bridge).
  */
@@ -10,7 +10,7 @@ export const RESERVED_BY_SONORA = Object.freeze({
   audioDevices: Object.freeze(['Sonora DSP Bridge', 'VB-Audio Virtual Cable']),
 });
 
-export const SOVEREIGN_DEFAULTS = Object.freeze({
+export const APP_DEFAULTS = Object.freeze({
   port: 47890,
   hotkeys: Object.freeze({
     toggleCockpit: 'CommandOrControl+Alt+X',
@@ -141,7 +141,7 @@ export class SonoraCoexistenceManager {
     return {
       ...this.lastStatus,
       reservedBySonora: RESERVED_BY_SONORA,
-      sovereignDefaults: SOVEREIGN_DEFAULTS,
+      appDefaults: APP_DEFAULTS,
     };
   }
 

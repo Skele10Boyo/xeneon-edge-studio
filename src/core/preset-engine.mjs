@@ -253,7 +253,7 @@ export class PresetEngine extends EventEmitter {
   exportPreset(name) {
     const p = this.getPreset(name);
     if (!p) throw new Error(`Preset '${name}' not found`);
-    return JSON.stringify({ schema: 'xeneon-sovereign-preset-v1', exportedAt: new Date().toISOString(), preset: p }, null, 2);
+    return JSON.stringify({ schema: 'edge-studio-preset-v1', exportedAt: new Date().toISOString(), preset: p }, null, 2);
   }
 
   importPreset(jsonStr) {

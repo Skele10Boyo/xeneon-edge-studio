@@ -109,7 +109,7 @@ export class WsLiteClient extends EventEmitter {
   }
 }
 
-export function attachWsServer(httpServer, { path = '/ws', onConnection }) {
+export function attachWsServer(httpServer, { path = '/ws', onConnection, verify }) {
   const clients = new Set();
 
   httpServer.on('upgrade', (req, socket) => {
@@ -119,7 +119,7 @@ export function attachWsServer(httpServer, { path = '/ws', onConnection }) {
       return;
     }
     const key = req.headers['sec-websocket-key'];
-    if (!key) {
+    if (!key || (typeof verify === 'function' && !verify(req))) {
       socket.destroy();
       return;
     }

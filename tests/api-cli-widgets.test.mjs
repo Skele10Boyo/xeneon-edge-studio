@@ -22,7 +22,7 @@ function runCli(args, env = {}) {
 
 test('HTTP API, WebSocket broadcast, custom widgets, health reports, and xeneon-ctl CLI work end-to-end', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xeneon-srv-'));
-  const srv = await createXeneonServer({ port: 0, host: '127.0.0.1', dataDir: tmpDir, forceVirtual: true, keySpacingMs: 0, pollIntervalMs: 60000 });
+  const srv = await createXeneonServer({ port: 0, host: '127.0.0.1', dataDir: tmpDir, forceVirtual: true, keySpacingMs: 0, pollIntervalMs: 60000, backgroundJobs: false });
   const baseUrl = `http://127.0.0.1:${srv.port}`;
 
   try {
@@ -57,7 +57,7 @@ test('HTTP API, WebSocket broadcast, custom widgets, health reports, and xeneon-
       body: JSON.stringify({ format: 'html' }),
     });
     const rptText = await rptRes.text();
-    assert.ok(rptText.includes('<!DOCTYPE html>') && rptText.includes('Xeneon Sovereign'));
+    assert.ok(rptText.includes('<!DOCTYPE html>') && rptText.includes('Edge Studio'));
 
     // 4. Custom widget SDK CRUD + shim delivery
     const cwCreate = await fetch(`${baseUrl}/api/widgets/custom`, {
@@ -107,7 +107,7 @@ test('HTTP API, WebSocket broadcast, custom widgets, health reports, and xeneon-
     assert.equal(sonoraCli.data.audioRoutingTouched, false);
 
     const rptCli = await runCli(['health', 'report', '--format', 'markdown'], cliEnv);
-    assert.ok(rptCli.stdout.includes('# Xeneon Sovereign PC Health Report'));
+    assert.ok(rptCli.stdout.includes('# Edge Studio PC Health Report'));
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

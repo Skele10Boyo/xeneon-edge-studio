@@ -20,7 +20,7 @@ const SHIM_SCRIPT = `
   };
   // Compatibility shim for .icuewidget manifests
   window.icue = {
-    version: '5.49-sovereign-shim',
+    version: '5.49-compat',
     sensors: { subscribe(cb){ return window.xeneonWidget.onTelemetry(cb); } },
     storage: {
       get: (k, fb) => Promise.resolve(window.xeneonWidget.getStorage(k, fb)),

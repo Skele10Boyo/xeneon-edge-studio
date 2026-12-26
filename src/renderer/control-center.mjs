@@ -1,14 +1,24 @@
 const state = {
-  tab: 'calibration',
+  tab: 'display',
   snapshot: null,
+  settings: null,
+  types: null,
+  deckDraft: null,
+  deckPageIdx: 0,
+  scheduleDraft: null,
+  dirty: false,
 };
+
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.remove('hidden');
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.add('hidden'), 2400);
+  toast._t = setTimeout(() => el.classList.add('hidden'), 2800);
 }
 
 async function api(method, url, body) {
@@ -20,261 +30,635 @@ async function api(method, url, body) {
   const ct = res.headers.get('content-type') || '';
   if (ct.includes('application/json')) {
     const j = await res.json();
-    if (!res.ok || !j.ok) throw new Error(j.error || `HTTP ${res.status}`);
-    return j.data;
+    if (!res.ok || j.ok === false) throw new Error(j.error || `HTTP ${res.status}`);
+    return j.data ?? j;
   }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.text();
+}
+
+const run = (fn) => async (...args) => { try { await fn(...args); } catch (e) { toast(e.message); } };
+
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name;
+  a.click();
 }
 
 function scalePreview() {
   const wrap = document.getElementById('previewWrap');
   const frame = document.getElementById('cockpitPreview');
   if (!wrap || !frame) return;
-  const scale = wrap.clientWidth / 2560;
-  frame.style.transform = `scale(${scale})`;
+  frame.style.transform = `scale(${wrap.clientWidth / 2560})`;
 }
 window.addEventListener('resize', scalePreview);
 
 async function loadSnapshot() {
-  state.snapshot = await api('GET', '/api/status');
-  const s = state.snapshot;
-  document.body.dataset.theme = s.uiState?.theme || 'obsidian-ember';
-  document.getElementById('ccModeBadge').textContent = `${s.hardware?.probe?.mode || 'virtual'} · FW ${s.hardware?.firmware || '20250714V1'}`;
+  const [snap, settings] = await Promise.all([api('GET', '/api/status'), api('GET', '/api/settings')]);
+  state.snapshot = snap;
+  state.settings = settings;
+  if (!state.types) state.types = await api('GET', '/api/macros/types');
+  document.body.dataset.theme = snap.uiState?.theme || 'obsidian-ember';
+  const probe = snap.hardware?.probe || {};
+  const badge = document.getElementById('ccModeBadge');
+  badge.textContent = probe.mode === 'virtual' ? 'Demo mode — Edge not detected' : probe.hidConnected ? 'Xeneon Edge connected' : 'Edge not detected';
+  badge.className = `badge-chip ${probe.mode !== 'virtual' && probe.hidConnected ? '' : 'warn'}`;
+  document.getElementById('ccVersion').textContent = `v${snap.app?.version || ''}`;
   renderTab();
   scalePreview();
 }
 
-function renderTab() {
-  const host = document.getElementById('tabHost');
+/* ---------------- Shared: action editor (deck keys + schedule rules) ---------------- */
+
+const HW_SETTINGS = [
+  ['backlight', 'Backlight', 0, 100], ['brightness', 'Brightness', 0, 100], ['contrast', 'Contrast', 0, 100],
+  ['sharpness', 'Sharpness', 0, 4], ['saturation', 'Saturation', 0, 100], ['low-blue-light', 'Blue-light filter', 0, 10],
+];
+
+function actionEditor(action = { type: 'system', command: 'lock' }) {
+  const t = state.types || { actions: [], systemCommands: [] };
   const s = state.snapshot;
-  if (!s) return;
-  const hw = s.hardware.readable;
-  const mo = s.hardware.menuOnly;
-
-  if (state.tab === 'calibration') {
-    host.innerHTML = `<div class="cc-grid">
-      <div class="cc-card">
-        <h3>Readable HID &amp; DDC/CI Channels</h3>
-        <div class="slider-row"><span>Backlight</span><input type="range" min="0" max="100" value="${hw.backlight}" data-hw="backlight"><span class="val">${hw.backlight}</span></div>
-        <div class="slider-row"><span>HID Bright</span><input type="range" min="0" max="100" value="${hw.brightness}" data-hw="brightness"><span class="val">${hw.brightness}</span></div>
-        <div class="slider-row"><span>Contrast</span><input type="range" min="0" max="100" value="${hw.contrast}" data-hw="contrast"><span class="val">${hw.contrast}</span></div>
-        <div class="slider-row"><span>Sharpness</span><input type="range" min="0" max="4" value="${hw.sharpness}" data-hw="sharpness"><span class="val">${hw.sharpness}</span></div>
-        <div class="slider-row"><span>Red Gain</span><input type="range" min="0" max="255" value="${hw.red}" data-hw="red"><span class="val">${hw.red}</span></div>
-        <div class="slider-row"><span>Green Gain</span><input type="range" min="0" max="255" value="${hw.green}" data-hw="green"><span class="val">${hw.green}</span></div>
-        <div class="slider-row"><span>Blue Gain</span><input type="range" min="0" max="255" value="${hw.blue}" data-hw="blue"><span class="val">${hw.blue}</span></div>
-        <div class="slider-row"><span>Kelvin K</span><input type="range" min="2500" max="9500" step="100" value="${hw.estimatedKelvin}" data-kelvin="1"><span class="val">${hw.estimatedKelvin}</span></div>
-        <div class="sub-num">Active Preset: <strong>${hw.presetLabel}</strong> · Writing RGB/Kelvin auto-promotes VCP 0x14 → User 1 (0x0B)</div>
-      </div>
-      <div class="cc-card">
-        <h3>10 Unlocked OSD-Only Settings</h3>
-        <div class="kv-row"><span>Picture Effect</span><select class="select-sm" data-hw-sel="effect">${['standard','game','movie','photo','vivid'].map((o) => `<option ${mo.effect===o?'selected':''}>${o}</option>`).join('')}</select></div>
-        <div class="kv-row"><span>Aspect Ratio</span><select class="select-sm" data-hw-sel="aspect">${['full','16:9','4:3'].map((o) => `<option ${mo.aspect===o?'selected':''}>${o}</option>`).join('')}</select></div>
-        <div class="kv-row"><span>Audio Source</span><select class="select-sm" data-hw-sel="audio-source">${['digital','analog'].map((o) => `<option ${mo['audio-source']===o?'selected':''}>${o}</option>`).join('')}</select></div>
-        <div class="slider-row"><span>Saturation</span><input type="range" min="0" max="100" value="${mo.saturation}" data-hw="saturation"><span class="val">${mo.saturation}</span></div>
-        <div class="slider-row"><span>Low Blue</span><input type="range" min="0" max="10" value="${mo['low-blue-light']}" data-hw="low-blue-light"><span class="val">${mo['low-blue-light']}</span></div>
-        <div class="slider-row"><span>Panel Vol</span><input type="range" min="0" max="100" value="${mo.volume}" data-hw="volume"><span class="val">${mo.volume}</span></div>
-        <div class="ctrl-grid-3">
-          <button class="btn ${mo.overdrive==='on'?'active':''}" data-hw-tog="overdrive" data-cur="${mo.overdrive}">OD: ${mo.overdrive}</button>
-          <button class="btn ${mo.dcr==='on'?'active':''}" data-hw-tog="dcr" data-cur="${mo.dcr}">DCR: ${mo.dcr}</button>
-          <button class="btn ${mo.rotate==='180'?'active':''}" data-hw-tog-rot="rotate" data-cur="${mo.rotate}">Rot: ${mo.rotate}°</button>
-        </div>
-        <div class="sub-num">Verified safe by exhaustive single-lost-key simulation against Misc &gt; Reset.</div>
-      </div>
-    </div>`;
-  } else if (state.tab === 'touch-sonora') {
-    const t = s.touch || {};
-    const dig = t.digimon || {};
-    const son = s.sonora || {};
-    host.innerHTML = `<div class="cc-grid">
-      <div class="cc-card">
-        <h3>Windows 11 Touch Focus-Steal Jailbreak</h3>
-        <div class="kv-row"><span>WS_EX_NOACTIVATE Window Shield</span><button class="btn ${t.noActivate?'active':''}" id="togNoAct">${t.noActivate?'ENABLED':'OFF'}</button></div>
-        <div class="kv-row"><span>WH_MOUSE_LL Cursor Guard (0xFF515700)</span><button class="btn ${t.cursorGuard?'active':''}" id="togCursor">${t.cursorGuard?'ENABLED':'OFF'}</button></div>
-        <div class="kv-row"><span>Digimon Registry Mapping</span><span class="badge-chip ${dig.edgeMapped?'':'warn'}">${dig.edgeMapped?'Mapped → CRXED00':'Repair Needed'}</span></div>
-        <div class="sub-num">Run elevated script <code>src/native/repair-win11-touch-mapping.ps1</code> on Win11 24H2 to create a .reg backup and bind <code>VID_27C0&amp;PID_0859</code> → <code>CRXED00</code>.</div>
-      </div>
-      <div class="cc-card">
-        <h3>Sonora Standalone Coexistence</h3>
-        <div class="kv-row"><span>Sonora Audio Routing Touched</span><span class="badge-chip">NEVER (Passive Only)</span></div>
-        <div class="kv-row"><span>Port / Hotkey Non-Collision</span><span class="badge-chip">47890 · Ctrl+Alt+X/P/B/L</span></div>
-        <div class="kv-row"><span>Current DSP Output</span><strong>${son.defaultOutput || 'Speakers'}</strong></div>
-        <div class="ctrl-grid">
-          <button class="btn primary" id="ccDockLeft">Dock Sonora Right (1280×720)</button>
-          <button class="btn" id="ccDockFull">Restore Full 2560×720</button>
-        </div>
-      </div>
-    </div>`;
-    document.getElementById('togNoAct').onclick = async () => { await api('POST', '/api/touch', { noActivate: !t.noActivate }); loadSnapshot(); };
-    document.getElementById('togCursor').onclick = async () => { await api('POST', '/api/touch', { cursorGuard: !t.cursorGuard }); loadSnapshot(); };
-    document.getElementById('ccDockLeft').onclick = async () => { await api('POST', '/api/sonora/dock', { side: 'left-dock' }); toast('Split-Dock applied'); loadSnapshot(); };
-    document.getElementById('ccDockFull').onclick = async () => { await api('POST', '/api/geometry', { mode: 'full' }); toast('Full 2560×720 restored'); loadSnapshot(); };
-  } else if (state.tab === 'presets') {
-    host.innerHTML = `<div class="cc-card">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <h3>Unified Hardware + Layout Presets</h3>
-        <button class="btn ${s.autoSwitchEnabled?'active':''}" id="togAutoSwitch">Auto-Switch: ${s.autoSwitchEnabled?'ON':'OFF'}</button>
-      </div>
-      <div class="cc-grid">${s.presets.map((p) => `
-        <div class="cc-card" style="border-color:${s.activePreset===p.name?'var(--accent)':'var(--card-border)'}">
-          <div class="kv-row"><strong>${p.label}</strong><span class="tile-meta">${p.layoutMode}</span></div>
-          <div class="sub-num">${p.description}</div>
-          <div class="sub-num">Apps: ${(p.autoApps || []).join(', ') || 'Manual / Hotkey'}</div>
-          <button class="btn ${s.activePreset===p.name?'primary':''}" data-apply-preset="${p.name}">${s.activePreset===p.name?'Active':'Apply Preset'}</button>
-        </div>`).join('')}
-      </div>
-    </div>`;
-    document.getElementById('togAutoSwitch').onclick = async () => {
-      await api('POST', '/api/presets/autoswitch', { enabled: !s.autoSwitchEnabled });
-      loadSnapshot();
-    };
-    host.querySelectorAll('[data-apply-preset]').forEach((b) => {
-      b.onclick = async () => {
-        await api('POST', '/api/presets/apply', { name: b.dataset.applyPreset, source: 'manual' });
-        toast(`Applied ${b.dataset.applyPreset}`);
-        loadSnapshot();
-      };
-    });
-  } else if (state.tab === 'health') {
-    const h = s.health;
-    host.innerHTML = `<div class="cc-grid">
-      <div class="cc-card">
-        <h3>PC Health Summary — ${h.score}/100 (${h.grade})</h3>
-        <div class="kv-row"><span>Thermal</span><strong>${h.subScores.thermal}</strong></div>
-        <div class="kv-row"><span>Storage SMART</span><strong>${h.subScores.storage}</strong></div>
-        <div class="kv-row"><span>Memory</span><strong>${h.subScores.memory}</strong></div>
-        <div class="kv-row"><span>Network</span><strong>${h.subScores.network}</strong></div>
-        <div class="ctrl-grid-3">
-          <button class="btn primary" data-exp="html">Export HTML</button>
-          <button class="btn" data-exp="markdown">Export MD</button>
-          <button class="btn" data-exp="json">Export JSON</button>
-        </div>
-      </div>
-      <div class="cc-card">
-        <h3>Recommendations</h3>
-        <ul style="margin:0;padding-left:18px;font-size:13px;color:var(--muted);">
-          ${h.recommendations.map((r) => `<li style="margin:6px 0">${r}</li>`).join('')}
-        </ul>
-      </div>
-    </div>`;
-    host.querySelectorAll('[data-exp]').forEach((b) => {
-      b.onclick = async () => {
-        const format = b.dataset.exp;
-        const text = await api('POST', '/api/health/report', { format });
-        const blob = new Blob([text], { type: format === 'html' ? 'text/html' : format === 'json' ? 'application/json' : 'text/markdown' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = `xeneon-health-report.${format === 'markdown' ? 'md' : format}`;
-        a.click();
-        toast(`Exported ${format.toUpperCase()} health report`);
-      };
-    });
-  } else if (state.tab === 'macros') {
-    const tiles = s.macros?.[0]?.tiles || [];
-    host.innerHTML = `<div class="cc-card">
-      <h3>Virtual Stream Deck Keys</h3>
-      <div class="cc-grid">${tiles.map((t, i) => `
-        <div class="cc-card"><div class="kv-row"><strong>${t.icon} ${t.label}</strong><span class="tile-meta">${t.action.type}</span></div>
-        <button class="btn" data-test-macro="${i}">Test Fire Key</button></div>`).join('')}
-      </div>
-    </div>`;
-    host.querySelectorAll('[data-test-macro]').forEach((b) => {
-      b.onclick = async () => {
-        const tile = tiles[Number(b.dataset.testMacro)];
-        await api('POST', '/api/macros/execute', { action: tile.action });
-        toast(`Fired ${tile.label}`);
-      };
-    });
-  } else if (state.tab === 'widgets') {
-    host.innerHTML = `<div class="cc-grid">
-      <div class="cc-card">
-        <h3>Installed Custom &amp; .icuewidget Tiles</h3>
-        ${s.customWidgets.map((w) => `<div class="kv-row"><span><strong>${w.name}</strong> <span class="badge-chip">${w.type}</span></span><button class="btn danger" data-del-w="${w.id}">Delete</button></div>`).join('') || '<div class="sub-num">None installed</div>'}
-      </div>
-      <div class="cc-card">
-        <h3>Create / Import HTML Widget</h3>
-        <input class="input-sm" id="cwName" placeholder="Widget name (e.g. GPU Badge)" />
-        <select class="select-sm" id="cwType"><option value="native">Native Xeneon Widget</option><option value="icuewidget">.icuewidget Shim Mode</option></select>
-        <textarea class="input-sm" id="cwHtml" rows="4" placeholder="<div id='v'>Hello Xeneon</div>"></textarea>
-        <textarea class="input-sm" id="cwJs" rows="4" placeholder="window.icue.sensors.subscribe(d => { document.getElementById('v').textContent = d.cpu.loadPct + '%'; })"></textarea>
-        <button class="btn primary" id="btnSaveCw">Save &amp; Mount Widget</button>
-      </div>
-    </div>`;
-    document.getElementById('btnSaveCw').onclick = async () => {
-      await api('POST', '/api/widgets/custom', {
-        name: document.getElementById('cwName').value || 'Custom Tile',
-        type: document.getElementById('cwType').value,
-        html: document.getElementById('cwHtml').value,
-        js: document.getElementById('cwJs').value,
-      });
-      toast('Saved custom widget');
-      loadSnapshot();
-    };
-    host.querySelectorAll('[data-del-w]').forEach((b) => {
-      b.onclick = async () => { await api('DELETE', `/api/widgets/custom/${b.dataset.delW}`); loadSnapshot(); };
-    });
-  } else {
-    host.innerHTML = `<div class="cc-grid">
-      <div class="cc-card">
-        <h3>CLI Reference (<code>xeneon-ctl</code>)</h3>
-        <pre style="margin:0;font-family:var(--font-mono);font-size:12px;color:var(--accent);overflow-x:auto;">xeneon-ctl status --json
-xeneon-ctl set backlight 75
-xeneon-ctl set overdrive on
-xeneon-ctl kelvin 4200
-xeneon-ctl preset apply competitive-gaming
-xeneon-ctl sonora dock left-dock
-xeneon-ctl health report --format html</pre>
-      </div>
-      <div class="cc-card">
-        <h3>External Integrations</h3>
-        <div class="kv-row"><span>Open-Meteo Weather</span><button class="btn" id="refWeather">Refresh</button></div>
-        <div class="kv-row"><span>Local API Endpoint</span><code>${location.origin}</code></div>
-        <div class="sub-num">Zero cloud account required. All presets, reports, and custom widgets stay local on disk.</div>
-      </div>
-    </div>`;
-    document.getElementById('refWeather').onclick = async () => {
-      await api('POST', '/api/integrations/refresh', { type: 'weather' });
-      toast('Weather cache refreshed');
-    };
+  const field = (name, inner) => `<label class="af"><span>${name}</span>${inner}</label>`;
+  const opt = (v, label, cur) => `<option value="${esc(v)}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(label)}</option>`;
+  let fields = '';
+  switch (action.type) {
+    case 'preset': fields = field('Preset', `<select data-f="preset">${s.presets.map((p) => opt(p.name, p.label, action.preset)).join('')}</select>`); break;
+    case 'system': fields = field('Action', `<select data-f="command">${t.systemCommands.map((c) => opt(c.id, c.label, action.command)).join('')}</select>`); break;
+    case 'launch': fields = field('Program, file, or folder', `<input data-f="path" value="${esc(action.path)}" placeholder="C:\\Program Files\\Steam\\steam.exe">`) + field('Arguments', `<input data-f="args" value="${esc(Array.isArray(action.args) ? action.args.join(' ') : action.args)}" placeholder="optional">`); break;
+    case 'url':
+    case 'webhook': fields = field('URL', `<input data-f="url" value="${esc(action.url)}" placeholder="https://…">`); break;
+    case 'media': fields = field('Key', `<select data-f="command">${[['toggle', 'Play / pause'], ['next', 'Next track'], ['prev', 'Previous track']].map(([v, l]) => opt(v, l, action.command)).join('')}</select>`); break;
+    case 'volume': fields = field('Change (%)', `<input type="number" data-f="delta" min="-50" max="50" value="${esc(action.delta ?? 10)}">`); break;
+    case 'kelvin': fields = field('Kelvin', `<input type="number" data-f="kelvin" min="2500" max="9500" step="100" value="${esc(action.kelvin ?? 6500)}">`); break;
+    case 'hardware': fields = field('Setting', `<select data-f="setting">${HW_SETTINGS.map(([v, l]) => opt(v, l, action.setting)).join('')}</select>`) + field('Value', `<input type="number" data-f="value" value="${esc(action.value ?? 50)}">`); break;
+    case 'obs': fields = field('Command', `<select data-f="command">${[['toggle-stream', 'Start/stop stream'], ['toggle-record', 'Start/stop recording'], ['save-replay', 'Save replay'], ['scene', 'Switch scene']].map(([v, l]) => opt(v, l, action.command)).join('')}</select>`) + field('Scene', `<input data-f="scene" value="${esc(action.scene)}" list="obsScenes" placeholder="only for Switch scene">`); break;
+    case 'ha-toggle': fields = field('Entity', `<input data-f="entity" value="${esc(action.entity)}" list="haEntities" placeholder="light.desk">`); break;
+    case 'sonora-dock': fields = field('Sonora goes on the', `<select data-f="side">${[['left-dock', 'Right half'], ['right-dock', 'Left half']].map(([v, l]) => opt(v, l, action.side)).join('')}</select>`); break;
+    default: fields = '';
   }
+  return `<div class="action-editor">
+    <label class="af"><span>Does</span><select data-f="type">${t.actions.map((a) => opt(a.type, a.label, action.type)).join('')}</select></label>
+    ${fields}
+  </div>`;
+}
 
-  // Bind common calibration controls
-  host.querySelectorAll('[data-hw]').forEach((inp) => {
-    inp.oninput = () => { inp.nextElementSibling.textContent = inp.value; };
-    inp.onchange = async () => {
-      await api('POST', '/api/hardware/settings', { [inp.dataset.hw]: Number(inp.value) });
-      toast(`Set ${inp.dataset.hw} = ${inp.value}`);
-    };
+function readAction(root) {
+  const ae = $('.action-editor', root);
+  const action = {};
+  $$('[data-f]', ae).forEach((el) => {
+    const k = el.dataset.f;
+    let v = el.value;
+    if (['delta', 'kelvin', 'value'].includes(k)) v = Number(v);
+    if (v !== '' && v !== undefined) action[k] = v;
   });
-  host.querySelectorAll('[data-kelvin]').forEach((inp) => {
-    inp.oninput = () => { inp.nextElementSibling.textContent = inp.value; };
-    inp.onchange = async () => { await api('POST', '/api/hardware/kelvin', { kelvin: Number(inp.value) }); toast(`Kelvin → ${inp.value}K`); };
-  });
-  host.querySelectorAll('[data-hw-sel]').forEach((sel) => {
-    sel.onchange = async () => { await api('POST', '/api/hardware/settings', { [sel.dataset.hwSel]: sel.value }); toast(`OSD ${sel.dataset.hwSel} → ${sel.value}`); };
-  });
-  host.querySelectorAll('[data-hw-tog]').forEach((btn) => {
-    btn.onclick = async () => {
-      const next = btn.dataset.cur === 'on' ? 'off' : 'on';
-      await api('POST', '/api/hardware/settings', { [btn.dataset.hwTog]: next });
-      loadSnapshot();
-    };
-  });
-  host.querySelectorAll('[data-hw-tog-rot]').forEach((btn) => {
-    btn.onclick = async () => {
-      const next = btn.dataset.cur === '180' ? '0' : '180';
-      await api('POST', '/api/hardware/settings', { rotate: next });
-      loadSnapshot();
-    };
+  return action;
+}
+
+function bindActionTypeChange(root, onChange) {
+  $$('.action-editor [data-f="type"]', root).forEach((sel) => {
+    sel.onchange = () => onChange(sel.closest('[data-row]'), sel.value);
   });
 }
 
-document.querySelectorAll('.cc-nav-btn').forEach((btn) => {
-  btn.onclick = () => {
-    document.querySelectorAll('.cc-nav-btn').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    state.tab = btn.dataset.tab;
-    renderTab();
-  };
-});
+function dataLists() {
+  const s = state.snapshot;
+  return `<datalist id="obsScenes">${(s.obs?.scenes || []).map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
+    <datalist id="haEntities">${(s.smartHome?.entities || []).map((e) => `<option value="${esc(e.id)}">${esc(e.name)}</option>`).join('')}</datalist>`;
+}
 
-loadSnapshot();
+/* ---------------- Tabs ---------------- */
+
+function tabDisplay(host) {
+  const s = state.snapshot;
+  const hw = s.hardware.readable || {};
+  const mo = s.hardware.menuOnly || {};
+  const slider = (label, key, min, max, val, extra = '') => `<div class="slider-row"><span>${label}</span><input type="range" min="${min}" max="${max}" value="${val ?? min}" data-hw="${key}" ${extra}><span class="val">${val ?? '—'}</span></div>`;
+  const sel = (label, key, opts, cur) => `<div class="kv-row"><span>${label}</span><select class="select-sm" data-hw-sel="${key}">${opts.map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`;
+  host.innerHTML = `<div class="cc-grid">
+    <div class="cc-card">
+      <h3>Picture</h3>
+      ${slider('Backlight', 'backlight', 0, 100, hw.backlight)}
+      ${slider('Brightness', 'brightness', 0, 100, hw.brightness)}
+      ${slider('Contrast', 'contrast', 0, 100, hw.contrast)}
+      ${slider('Sharpness', 'sharpness', 0, 4, hw.sharpness)}
+      <div class="slider-row"><span>White balance</span><input type="range" min="2500" max="9500" step="100" value="${hw.estimatedKelvin ?? 6500}" data-kelvin="1"><span class="val">${hw.estimatedKelvin ?? 6500}K</span></div>
+      <details><summary class="sub-num">Fine-tune red / green / blue</summary>
+        ${slider('Red', 'red', 0, 255, hw.red)}
+        ${slider('Green', 'green', 0, 255, hw.green)}
+        ${slider('Blue', 'blue', 0, 255, hw.blue)}
+      </details>
+      <div class="sub-num">Color mode: <strong>${esc(hw.presetLabel || '—')}</strong>. Changing white balance switches the monitor to its User color mode automatically.</div>
+    </div>
+    <div class="cc-card">
+      <h3>Menu settings</h3>
+      <div class="sub-num" style="margin-bottom:4px;">These normally require the on-screen menu buttons. Edge Studio navigates the menu for you.</div>
+      ${sel('Picture mode', 'effect', [['standard', 'Standard'], ['game', 'Game'], ['movie', 'Movie'], ['photo', 'Photo'], ['vivid', 'Vivid']], mo.effect)}
+      ${sel('Aspect ratio', 'aspect', [['full', 'Full'], ['16:9', '16:9'], ['4:3', '4:3']], mo.aspect)}
+      ${sel('Audio input', 'audio-source', [['digital', 'Digital'], ['analog', 'Analog']], mo['audio-source'])}
+      ${slider('Saturation', 'saturation', 0, 100, mo.saturation)}
+      ${slider('Blue-light filter', 'low-blue-light', 0, 10, mo['low-blue-light'])}
+      ${slider('Speaker volume', 'volume', 0, 100, mo.volume)}
+      <div class="ctrl-grid-3">
+        <button class="btn ${mo.overdrive === 'on' ? 'active' : ''}" data-hw-tog="overdrive" data-cur="${esc(mo.overdrive)}">Overdrive: ${mo.overdrive === 'on' ? 'on' : 'off'}</button>
+        <button class="btn ${mo.dcr === 'on' ? 'active' : ''}" data-hw-tog="dcr" data-cur="${esc(mo.dcr)}">Dynamic contrast: ${mo.dcr === 'on' ? 'on' : 'off'}</button>
+        <button class="btn ${mo.rotate === '180' ? 'active' : ''}" data-hw-tog-rot="1" data-cur="${esc(mo.rotate)}">Flip 180°: ${mo.rotate === '180' ? 'on' : 'off'}</button>
+      </div>
+    </div>
+    <div class="cc-card">
+      <h3>Power</h3>
+      <div class="ctrl-grid">
+        <button class="btn danger" id="ccBlank">Turn Edge screen off</button>
+        <button class="btn" id="ccWake">Wake Edge screen</button>
+      </div>
+      <div class="sub-num">Auto-dim and auto-off when you're away are in <a href="#" data-goto="settings">Settings</a>.</div>
+    </div>
+  </div>`;
+  $('#ccBlank').onclick = run(async () => { await api('POST', '/api/hardware/power', { action: 'blank' }); toast('Screen off'); });
+  $('#ccWake').onclick = run(async () => { await api('POST', '/api/hardware/power', { action: 'unblank' }); toast('Screen on'); });
+}
+
+function tabTouch(host) {
+  const s = state.snapshot;
+  const t = s.touch || {};
+  const dig = t.digimon || {};
+  const son = s.sonora || {};
+  host.innerHTML = `<div class="cc-grid">
+    <div class="cc-card">
+      <h3>Touch</h3>
+      <div class="kv-row"><span>Don't steal focus from my game/app when I tap the Edge</span><button class="btn ${t.noActivate ? 'active' : ''}" id="togNoAct">${t.noActivate ? 'On' : 'Off'}</button></div>
+      <div class="kv-row"><span>Put my mouse cursor back after a tap</span><button class="btn ${t.cursorGuard ? 'active' : ''}" id="togCursor">${t.cursorGuard ? 'On' : 'Off'}</button></div>
+      <div class="kv-row"><span>Touch mapped to the Edge</span><span class="badge-chip ${dig.edgeMapped ? '' : 'warn'}">${dig.edgeMapped ? 'Yes' : 'Needs repair'}</span></div>
+      ${dig.edgeMapped ? '' : '<div class="sub-num">If taps land on your main monitor, right-click <code>src\\native\\repair-win11-touch-mapping.ps1</code> → Run with PowerShell (as admin). It backs up the registry first.</div>'}
+    </div>
+    <div class="cc-card">
+      <h3>Sonora</h3>
+      <div class="kv-row"><span>Sonora</span><span class="badge-chip ${son.sonoraRunning ? '' : 'warn'}">${son.sonoraRunning ? 'Running' : 'Not running'}</span></div>
+      <div class="kv-row"><span>Output device</span><strong>${esc(son.defaultOutput || '—')}</strong></div>
+      <div class="sub-num">Edge Studio never changes your audio routing, uses its own port (47890) and hotkeys (Ctrl+Alt+…), so it runs fine alongside Sonora.</div>
+      <div class="ctrl-grid">
+        <button class="btn primary" id="ccDockLeft">Dashboard left, Sonora right</button>
+        <button class="btn" id="ccDockFull">Dashboard full width</button>
+      </div>
+    </div>
+  </div>`;
+  $('#togNoAct').onclick = run(async () => { await api('POST', '/api/touch', { noActivate: !t.noActivate }); await loadSnapshot(); });
+  $('#togCursor').onclick = run(async () => { await api('POST', '/api/touch', { cursorGuard: !t.cursorGuard }); await loadSnapshot(); });
+  $('#ccDockLeft').onclick = run(async () => { await api('POST', '/api/sonora/dock', { side: 'left-dock' }); toast('Split layout applied'); await loadSnapshot(); });
+  $('#ccDockFull').onclick = run(async () => { await api('POST', '/api/geometry', { mode: 'full' }); toast('Full width'); await loadSnapshot(); });
+}
+
+function tabPresets(host) {
+  const s = state.snapshot;
+  host.innerHTML = `
+    <div class="cc-card">
+      <div class="kv-row">
+        <h3>Presets</h3>
+        <div style="display:flex;gap:8px;">
+          <button class="btn ${s.autoSwitchEnabled ? 'active' : ''}" id="togAutoSwitch">Switch automatically by app: ${s.autoSwitchEnabled ? 'on' : 'off'}</button>
+          <label class="btn" style="cursor:pointer;">Import…<input type="file" id="presetImport" accept=".json,application/json" hidden></label>
+        </div>
+      </div>
+      <div class="cc-grid">${s.presets.map((p) => `
+        <div class="cc-card ${s.activePreset === p.name ? 'is-active' : ''}">
+          <div class="kv-row"><strong>${esc(p.label)}</strong><span class="tile-meta">${p.builtin ? 'Built-in' : 'Custom'}</span></div>
+          <div class="sub-num">${esc(p.description || '')}</div>
+          <div class="sub-num">Auto-apply for: ${esc((p.autoApps || []).join(', ') || '—')}</div>
+          <div class="ctrl-grid-3">
+            <button class="btn ${s.activePreset === p.name ? 'primary' : ''}" data-apply-preset="${esc(p.name)}">${s.activePreset === p.name ? 'Active' : 'Apply'}</button>
+            <button class="btn" data-export-preset="${esc(p.name)}">Export</button>
+            ${p.builtin ? '<span></span>' : `<button class="btn danger" data-del-preset="${esc(p.name)}">Delete</button>`}
+          </div>
+        </div>`).join('')}
+      </div>
+    </div>
+    <div class="cc-card">
+      <h3>Save current setup as a preset</h3>
+      <div class="sub-num">Captures the display settings, theme, and layout you have right now.</div>
+      <div class="form-grid">
+        <label class="af"><span>Name</span><input id="capLabel" placeholder="e.g. Late night editing"></label>
+        <label class="af"><span>Auto-apply when these apps are in front (optional)</span><input id="capApps" placeholder="premiere.exe, resolve.exe"></label>
+      </div>
+      <button class="btn primary" id="btnCapture">Save preset</button>
+    </div>`;
+  $('#togAutoSwitch').onclick = run(async () => { await api('POST', '/api/presets/autoswitch', { enabled: !s.autoSwitchEnabled }); await loadSnapshot(); });
+  $$('[data-apply-preset]', host).forEach((b) => { b.onclick = run(async () => { await api('POST', '/api/presets/apply', { name: b.dataset.applyPreset, source: 'manual' }); toast('Preset applied'); await loadSnapshot(); }); });
+  $$('[data-export-preset]', host).forEach((b) => {
+    b.onclick = run(async () => { download(`${b.dataset.exportPreset}.edgepreset.json`, await api('GET', `/api/presets/${encodeURIComponent(b.dataset.exportPreset)}/export`), 'application/json'); });
+  });
+  $$('[data-del-preset]', host).forEach((b) => {
+    b.onclick = run(async () => {
+      if (!confirm('Delete this preset?')) return;
+      await api('DELETE', `/api/presets/${encodeURIComponent(b.dataset.delPreset)}`);
+      toast('Preset deleted');
+      await loadSnapshot();
+    });
+  });
+  $('#presetImport').onchange = run(async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await api('POST', '/api/presets', { importJson: await file.text() });
+    toast('Preset imported');
+    await loadSnapshot();
+  });
+  $('#btnCapture').onclick = run(async () => {
+    const label = $('#capLabel').value.trim();
+    if (!label) throw new Error('Give the preset a name');
+    const autoApps = $('#capApps').value.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+    await api('POST', '/api/presets/capture', { label, autoApps });
+    toast(`Saved "${label}"`);
+    await loadSnapshot();
+  });
+}
+
+function tabHealth(host) {
+  const s = state.snapshot;
+  const h = s.health;
+  const rules = state.settings?.alertRules || [];
+  const units = { cpuTempC: '°C', gpuTempC: '°C', ramUsedPct: '%', minDiskFreePct: '% free', maxDiskWearPct: '% wear', lossPct: '% loss', pingMs: 'ms' };
+  host.innerHTML = `<div class="cc-grid">
+    <div class="cc-card">
+      <h3>Health score: ${h.score}/100 (${esc(h.grade)})</h3>
+      <div class="kv-row"><span>Temperatures</span><strong>${h.subScores.thermal}</strong></div>
+      <div class="kv-row"><span>Storage</span><strong>${h.subScores.storage}</strong></div>
+      <div class="kv-row"><span>Memory</span><strong>${h.subScores.memory}</strong></div>
+      <div class="kv-row"><span>Network</span><strong>${h.subScores.network}</strong></div>
+      <div class="ctrl-grid-3">
+        <button class="btn primary" data-exp="html">Save report (HTML)</button>
+        <button class="btn" data-exp="markdown">Markdown</button>
+        <button class="btn" data-exp="json">JSON</button>
+      </div>
+    </div>
+    <div class="cc-card">
+      <h3>Suggestions</h3>
+      <ul class="rec-list">${(h.recommendations || []).map((r) => `<li>${esc(r)}</li>`).join('') || '<li>Nothing to fix right now.</li>'}</ul>
+    </div>
+    <div class="cc-card">
+      <h3>Alerts</h3>
+      <div class="sub-num">Shown on the Edge and sent to your webhook (Settings) when crossed.</div>
+      ${rules.map((r) => `<div class="kv-row rule-row" data-rule="${esc(r.id)}">
+        <label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" data-rule-on ${r.enabled ? 'checked' : ''}> ${esc(r.label)}</label>
+        <span><span class="sub-num">${r.op === '<' ? 'below' : 'above'}</span> <input type="number" class="input-xs" data-rule-th value="${r.threshold}"> <span class="sub-num">${units[r.metric] || ''}</span></span>
+      </div>`).join('')}
+      <button class="btn primary" id="saveRules">Save alerts</button>
+    </div>
+  </div>`;
+  $$('[data-exp]', host).forEach((b) => {
+    b.onclick = run(async () => {
+      const format = b.dataset.exp;
+      const text = await api('POST', '/api/health/report', { format });
+      download(`pc-health-report.${format === 'markdown' ? 'md' : format}`, typeof text === 'string' ? text : JSON.stringify(text, null, 2), format === 'html' ? 'text/html' : format === 'json' ? 'application/json' : 'text/markdown');
+      toast('Report saved');
+    });
+  });
+  $('#saveRules').onclick = run(async () => {
+    const alertRules = $$('[data-rule]', host).map((row) => ({ id: row.dataset.rule, enabled: $('[data-rule-on]', row).checked, threshold: Number($('[data-rule-th]', row).value) }));
+    state.settings = await api('POST', '/api/settings', { alertRules });
+    toast('Alerts saved');
+  });
+}
+
+function tabDeck(host) {
+  if (!state.deckDraft) state.deckDraft = structuredClone(state.snapshot.macros || []);
+  const pages = state.deckDraft;
+  if (!pages.length) pages.push({ id: 'main', name: 'Main', tiles: [] });
+  if (state.deckPageIdx >= pages.length) state.deckPageIdx = 0;
+  const page = pages[state.deckPageIdx];
+  host.innerHTML = `
+    <div class="cc-card">
+      <div class="kv-row">
+        <h3>Deck</h3>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          ${pages.map((p, i) => `<button class="btn ${i === state.deckPageIdx ? 'active' : ''}" data-deck-page="${i}">${esc(p.name)}</button>`).join('')}
+          <button class="btn" id="deckAddPage">+ Page</button>
+        </div>
+      </div>
+      <div class="form-grid">
+        <label class="af"><span>Page name</span><input id="deckPageName" value="${esc(page.name)}"></label>
+        <div style="display:flex;gap:6px;align-items:end;">${pages.length > 1 ? '<button class="btn danger" id="deckDelPage">Delete page</button>' : ''}</div>
+      </div>
+      <div class="key-list">
+        ${page.tiles.map((k, i) => `<div class="key-row" data-row="${i}">
+          <input class="input-xs" data-k="icon" value="${esc(k.icon)}" maxlength="4" title="Icon (emoji)" style="width:48px;text-align:center;">
+          <input data-k="label" value="${esc(k.label)}" maxlength="24" placeholder="Label">
+          <input type="color" data-k="color" value="${esc(k.color || '#38bdf8')}" title="Color">
+          ${actionEditor(k.action)}
+          <div class="key-btns">
+            <button class="btn btn-xs" data-key-up="${i}" title="Move up">↑</button>
+            <button class="btn btn-xs" data-key-test="${i}" title="Try it">▶</button>
+            <button class="btn btn-xs danger" data-key-del="${i}" title="Remove">✕</button>
+          </div>
+        </div>`).join('') || '<div class="sub-num">No keys on this page yet.</div>'}
+      </div>
+      <div class="ctrl-grid-3">
+        <button class="btn" id="deckAddKey">+ Add key</button>
+        <button class="btn primary" id="deckSave">Save deck</button>
+        <button class="btn" id="deckReset">Restore default keys</button>
+      </div>
+      ${dataLists()}
+    </div>`;
+
+  const syncFromDom = () => {
+    page.name = $('#deckPageName').value.trim() || page.name;
+    $$('.key-row', host).forEach((row) => {
+      const k = page.tiles[Number(row.dataset.row)];
+      k.icon = $('[data-k="icon"]', row).value;
+      k.label = $('[data-k="label"]', row).value;
+      k.color = $('[data-k="color"]', row).value;
+      k.action = readAction(row);
+    });
+  };
+  bindActionTypeChange(host, (row, type) => { syncFromDom(); page.tiles[Number(row.dataset.row)].action = { type }; tabDeck(host); });
+  $$('[data-deck-page]', host).forEach((b) => { b.onclick = () => { syncFromDom(); state.deckPageIdx = Number(b.dataset.deckPage); tabDeck(host); }; });
+  $('#deckAddPage').onclick = () => { syncFromDom(); pages.push({ id: `page-${Date.now().toString(36)}`, name: `Page ${pages.length + 1}`, tiles: [] }); state.deckPageIdx = pages.length - 1; tabDeck(host); };
+  $('#deckDelPage')?.addEventListener('click', () => { if (confirm('Delete this page?')) { pages.splice(state.deckPageIdx, 1); state.deckPageIdx = 0; tabDeck(host); } });
+  $('#deckAddKey').onclick = () => { syncFromDom(); page.tiles.push({ label: 'New key', icon: '★', color: '#38bdf8', action: { type: 'system', command: 'calculator' } }); tabDeck(host); };
+  $$('[data-key-del]', host).forEach((b) => { b.onclick = () => { syncFromDom(); page.tiles.splice(Number(b.dataset.keyDel), 1); tabDeck(host); }; });
+  $$('[data-key-up]', host).forEach((b) => {
+    b.onclick = () => { syncFromDom(); const i = Number(b.dataset.keyUp); if (i > 0) [page.tiles[i - 1], page.tiles[i]] = [page.tiles[i], page.tiles[i - 1]]; tabDeck(host); };
+  });
+  $$('[data-key-test]', host).forEach((b) => {
+    b.onclick = run(async () => { syncFromDom(); const k = page.tiles[Number(b.dataset.keyTest)]; await api('POST', '/api/macros/execute', { action: k.action }); toast(`Ran "${k.label}"`); });
+  });
+  $('#deckSave').onclick = run(async () => {
+    syncFromDom();
+    const saved = await api('POST', '/api/macros/pages', { pages });
+    state.deckDraft = structuredClone(saved);
+    state.snapshot.macros = saved;
+    toast('Deck saved');
+    tabDeck(host);
+  });
+  $('#deckReset').onclick = run(async () => {
+    if (!confirm('Replace all keys with the defaults?')) return;
+    const saved = await api('POST', '/api/macros/reset');
+    state.deckDraft = structuredClone(saved);
+    state.deckPageIdx = 0;
+    toast('Default keys restored');
+    tabDeck(host);
+  });
+}
+
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function tabSchedule(host) {
+  if (!state.scheduleDraft) state.scheduleDraft = structuredClone(state.snapshot.schedule?.rules || []);
+  const rules = state.scheduleDraft;
+  const log = state.snapshot.schedule?.log || [];
+  host.innerHTML = `
+    <div class="cc-card">
+      <h3>Schedule</h3>
+      <div class="sub-num">Run any deck action at a set time — e.g. warm white balance in the evening, dim at night, apply a preset in the morning. No days selected = every day.</div>
+      <div class="key-list">
+        ${rules.map((r, i) => `<div class="key-row" data-row="${i}">
+          <input type="checkbox" data-r="enabled" ${r.enabled ? 'checked' : ''} title="Enabled">
+          <input data-r="label" value="${esc(r.label)}" placeholder="Name" style="max-width:160px;">
+          <input type="time" data-r="time" value="${esc(r.time)}">
+          <div class="days">${DAY_NAMES.map((d, di) => `<label class="day ${r.days.includes(di) ? 'on' : ''}"><input type="checkbox" data-day="${di}" ${r.days.includes(di) ? 'checked' : ''} hidden>${d[0]}</label>`).join('')}</div>
+          ${actionEditor(r.action)}
+          <div class="key-btns"><button class="btn btn-xs danger" data-rule-del="${i}">✕</button></div>
+        </div>`).join('') || '<div class="sub-num">No scheduled actions.</div>'}
+      </div>
+      <div class="ctrl-grid">
+        <button class="btn" id="schedAdd">+ Add</button>
+        <button class="btn primary" id="schedSave">Save schedule</button>
+      </div>
+      ${log.length ? `<details><summary class="sub-num">Recent runs</summary><ul class="rec-list">${log.slice().reverse().map((l) => `<li>${esc(new Date(l.at || l.ts).toLocaleString())} — ${esc(l.label || l.id)} ${l.ok === false ? `⚠ ${esc(l.error || '')}` : '✓'}</li>`).join('')}</ul></details>` : ''}
+      ${dataLists()}
+    </div>`;
+  const syncFromDom = () => {
+    $$('.key-row', host).forEach((row) => {
+      const r = rules[Number(row.dataset.row)];
+      r.enabled = $('[data-r="enabled"]', row).checked;
+      r.label = $('[data-r="label"]', row).value;
+      r.time = $('[data-r="time"]', row).value;
+      r.days = $$('[data-day]', row).filter((c) => c.checked).map((c) => Number(c.dataset.day));
+      r.action = readAction(row);
+    });
+  };
+  $$('.day', host).forEach((lbl) => { lbl.onclick = (e) => { e.preventDefault(); const c = $('input', lbl); c.checked = !c.checked; lbl.classList.toggle('on', c.checked); }; });
+  bindActionTypeChange(host, (row, type) => { syncFromDom(); rules[Number(row.dataset.row)].action = { type }; tabSchedule(host); });
+  $$('[data-rule-del]', host).forEach((b) => { b.onclick = () => { syncFromDom(); rules.splice(Number(b.dataset.ruleDel), 1); tabSchedule(host); }; });
+  $('#schedAdd').onclick = () => { syncFromDom(); rules.push({ label: 'New', time: '21:00', days: [], enabled: true, action: { type: 'kelvin', kelvin: 4500 } }); tabSchedule(host); };
+  $('#schedSave').onclick = run(async () => {
+    syncFromDom();
+    const saved = await api('POST', '/api/schedule', { rules });
+    state.snapshot.schedule = saved;
+    state.scheduleDraft = structuredClone(saved.rules);
+    toast('Schedule saved');
+    tabSchedule(host);
+  });
+}
+
+function tabWidgets(host) {
+  const s = state.snapshot;
+  host.innerHTML = `<div class="cc-grid">
+    <div class="cc-card">
+      <h3>Your custom widgets</h3>
+      ${s.customWidgets.map((w) => `<div class="kv-row"><span><strong>${esc(w.name)}</strong> <span class="badge-chip">${w.type === 'icuewidget' ? 'iCUE widget' : 'HTML'}</span></span><button class="btn danger" data-del-w="${esc(w.id)}">Delete</button></div>`).join('') || '<div class="sub-num">None yet.</div>'}
+      <div class="sub-num">Custom widgets appear in the "Custom Widget" tile. They run sandboxed and receive live PC stats.</div>
+    </div>
+    <div class="cc-card">
+      <h3>Add a widget</h3>
+      <label class="af"><span>Name</span><input id="cwName" placeholder="e.g. GPU badge"></label>
+      <label class="af"><span>Type</span><select id="cwType"><option value="native">HTML widget</option><option value="icuewidget">iCUE widget (compatibility mode)</option></select></label>
+      <label class="af"><span>Load from file (.html / .icuewidget)</span><input type="file" id="cwFile" accept=".html,.htm,.icuewidget,text/html"></label>
+      <label class="af"><span>HTML</span><textarea class="input-sm" id="cwHtml" rows="4" placeholder="<div id='v'>…</div>"></textarea></label>
+      <label class="af"><span>JavaScript</span><textarea class="input-sm" id="cwJs" rows="4" placeholder="window.addEventListener('message', e => { if (e.data.type === 'xeneon-telemetry') document.getElementById('v').textContent = Math.round(e.data.payload.cpu.loadPct) + '%'; })"></textarea></label>
+      <button class="btn primary" id="btnSaveCw">Save widget</button>
+    </div>
+  </div>`;
+  $('#cwFile').onchange = run(async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    $('#cwHtml').value = await f.text();
+    if (!$('#cwName').value) $('#cwName').value = f.name.replace(/\.[^.]+$/, '');
+    if (/\.icuewidget$/i.test(f.name)) $('#cwType').value = 'icuewidget';
+  });
+  $('#btnSaveCw').onclick = run(async () => {
+    await api('POST', '/api/widgets/custom', { name: $('#cwName').value || 'Custom widget', type: $('#cwType').value, html: $('#cwHtml').value, js: $('#cwJs').value });
+    toast('Widget saved');
+    await loadSnapshot();
+  });
+  $$('[data-del-w]', host).forEach((b) => { b.onclick = run(async () => { await api('DELETE', `/api/widgets/custom/${encodeURIComponent(b.dataset.delW)}`); await loadSnapshot(); }); });
+}
+
+function tabSettings(host) {
+  const st = state.settings || {};
+  const i = st.integrations || {};
+  const idle = st.idlePolicy || {};
+  const status = st.status || {};
+  const auto = st.autostart || {};
+  const statusChip = (ok, okText, badText) => `<span class="badge-chip ${ok ? '' : 'warn'}">${ok ? okText : badText}</span>`;
+  host.innerHTML = `<div class="cc-grid settings">
+    <div class="cc-card">
+      <h3>General</h3>
+      <div class="kv-row"><span>Start Edge Studio when I sign in to Windows</span><label class="switch"><input type="checkbox" id="setAutostart" ${auto.enabled ? 'checked' : ''} ${auto.supported ? '' : 'disabled'}><span></span></label></div>
+      ${auto.supported ? '' : '<div class="sub-num">Available on Windows.</div>'}
+      <h4>When I'm away</h4>
+      <div class="kv-row"><span>Dim the Edge</span><label class="switch"><input type="checkbox" id="idleOn" ${idle.enabled ? 'checked' : ''}><span></span></label></div>
+      <div class="form-grid">
+        <label class="af"><span>Dim after (minutes, 0 = never)</span><input type="number" id="idleDim" min="0" value="${Math.round((idle.dimAfterSec || 0) / 60)}"></label>
+        <label class="af"><span>Dim to backlight</span><input type="number" id="idleLevel" min="0" max="100" value="${idle.dimBacklight ?? 12}"></label>
+        <label class="af"><span>Screen off after (minutes, 0 = never)</span><input type="number" id="idleBlank" min="0" value="${Math.round((idle.blankAfterSec || 0) / 60)}"></label>
+      </div>
+    </div>
+
+    <div class="cc-card">
+      <h3>Weather & clocks</h3>
+      <div class="form-grid">
+        <label class="af"><span>City</span><input id="wCity" value="${esc(i.weatherCity)}"></label>
+        <div style="display:flex;align-items:end;"><button class="btn" id="wFind">Find & use</button></div>
+        <label class="af"><span>Units</span><select id="wUnits"><option value="imperial" ${i.weatherUnits !== 'metric' ? 'selected' : ''}>°F, mph</option><option value="metric" ${i.weatherUnits === 'metric' ? 'selected' : ''}>°C, km/h</option></select></label>
+      </div>
+      <label class="af"><span>World clocks (time zones, comma separated)</span><input id="wClocks" value="${esc((i.worldClocks || []).join(', '))}" placeholder="America/New_York, Europe/London"></label>
+      <div class="sub-num">Weather from Open-Meteo — free, no account. ${status.weather?.error ? `⚠ ${esc(status.weather.error)}` : ''}</div>
+    </div>
+
+    <div class="cc-card">
+      <h3>Calendar</h3>
+      <label class="af"><span>ICS / iCal link</span><input id="icsUrl" value="${esc(i.icsUrl)}" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics"></label>
+      <div class="sub-num">Google: Settings → your calendar → "Secret address in iCal format". Outlook: Settings → Shared calendars → Publish → ICS.</div>
+      <button class="btn" id="calRefresh">Refresh now</button>
+    </div>
+
+    <div class="cc-card">
+      <h3>Home Assistant ${i.homeAssistantUrl ? statusChip(!status.homeAssistant?.error, 'Connected', 'Not reachable') : ''}</h3>
+      <label class="af"><span>URL</span><input id="haUrl" value="${esc(i.homeAssistantUrl)}" placeholder="http://homeassistant.local:8123"></label>
+      <label class="af"><span>Long-lived access token</span><input id="haToken" type="password" autocomplete="off" placeholder="${i.homeAssistantTokenSet ? 'Saved — leave blank to keep' : 'Profile → Security → Create token'}"></label>
+      <label class="af"><span>Entities to show (comma or line separated)</span><textarea class="input-sm" id="haEntities" rows="3" placeholder="light.desk, switch.monitor_lamp, scene.movie_time, sensor.office_temperature">${esc((i.homeAssistantEntities || []).join(', '))}</textarea></label>
+      <button class="btn" id="haTest">Test connection</button>
+    </div>
+
+    <div class="cc-card">
+      <h3>OBS Studio ${i.obsEnabled ? statusChip(status.obs?.status === 'connected', 'Connected', esc(status.obs?.status || 'off')) : ''}</h3>
+      <div class="kv-row"><span>Connect to OBS</span><label class="switch"><input type="checkbox" id="obsOn" ${i.obsEnabled ? 'checked' : ''}><span></span></label></div>
+      <div class="form-grid">
+        <label class="af"><span>Host</span><input id="obsHost" value="${esc(i.obsHost)}"></label>
+        <label class="af"><span>Port</span><input id="obsPort" type="number" value="${esc(i.obsPort)}"></label>
+        <label class="af"><span>Password</span><input id="obsPass" type="password" autocomplete="off" placeholder="${i.obsPasswordSet ? 'Saved — leave blank to keep' : 'from OBS'}"></label>
+      </div>
+      <div class="sub-num">In OBS: Tools → WebSocket Server Settings → Enable, then copy the password. ${status.obs?.error ? `⚠ ${esc(status.obs.error)}` : ''}</div>
+    </div>
+
+    <div class="cc-card">
+      <h3>Notifications</h3>
+      <label class="af"><span>Send health alerts to (Discord, Slack, or ntfy.sh URL)</span><input id="hookUrl" value="${esc(i.webhookUrl)}" placeholder="https://discord.com/api/webhooks/…"></label>
+      <button class="btn" id="hookTest">Send test</button>
+      <h4>Network check</h4>
+      <label class="af"><span>Ping targets (host:port, comma separated)</span><input id="pingTargets" value="${esc((i.pingTargets || []).map((t) => `${t.host}:${t.port}`).join(', '))}"></label>
+      <div class="sub-num">Tip: add your game server, e.g. <code>192.0.2.10:27015</code>. The first target drives the ping number on the dashboard.</div>
+    </div>
+
+    <div class="cc-card">
+      <h3>Command line</h3>
+      <pre class="cli">xeneon-ctl status
+xeneon-ctl set backlight 75
+xeneon-ctl kelvin 4200
+xeneon-ctl preset apply battlestation
+xeneon-ctl sonora dock left-dock
+xeneon-ctl health report --format html</pre>
+      <div class="sub-num">Local API: <code>${esc(location.origin)}/api</code> — only reachable from this PC; other websites are blocked.</div>
+    </div>
+  </div>
+  <div class="save-bar"><span class="sub-num">Secrets are stored only on this PC and never shown again.</span><button class="btn primary" id="saveSettings">Save settings</button></div>`;
+
+  const collect = () => {
+    const targets = $('#pingTargets').value.split(',').map((x) => x.trim()).filter(Boolean).map((x, idx) => {
+      const m = x.match(/^\[?([^\]]+?)\]?:(\d+)$/);
+      return m ? { id: `t${idx}`, label: m[1], host: m[1], port: Number(m[2]) } : null;
+    }).filter(Boolean);
+    return {
+      integrations: {
+        weatherUnits: $('#wUnits').value,
+        worldClocks: $('#wClocks').value,
+        icsUrl: $('#icsUrl').value.trim(),
+        homeAssistantUrl: $('#haUrl').value.trim(),
+        homeAssistantToken: $('#haToken').value,
+        homeAssistantEntities: $('#haEntities').value,
+        obsEnabled: $('#obsOn').checked,
+        obsHost: $('#obsHost').value.trim() || '127.0.0.1',
+        obsPort: Number($('#obsPort').value) || 4455,
+        obsPassword: $('#obsPass').value,
+        webhookUrl: $('#hookUrl').value.trim(),
+        ...(targets.length ? { pingTargets: targets } : {}),
+      },
+      idlePolicy: {
+        enabled: $('#idleOn').checked,
+        dimAfterSec: Number($('#idleDim').value) * 60,
+        dimBacklight: Number($('#idleLevel').value),
+        blankAfterSec: Number($('#idleBlank').value) * 60,
+      },
+      ...(auto.supported ? { autostart: $('#setAutostart').checked } : {}),
+    };
+  };
+  const save = async (quiet) => {
+    state.settings = await api('POST', '/api/settings', collect());
+    if (!quiet) toast('Settings saved');
+  };
+  $('#saveSettings').onclick = run(async () => { await save(); tabSettings(host); });
+  $('#wFind').onclick = run(async () => {
+    const out = await api('POST', '/api/integrations/weather/location', { city: $('#wCity').value });
+    toast(`Weather set to ${out.location.city}`);
+    state.settings = await api('GET', '/api/settings');
+    tabSettings(host);
+  });
+  $('#calRefresh').onclick = run(async () => {
+    await save(true);
+    const out = await api('POST', '/api/integrations/refresh', { type: 'calendar' });
+    toast(out.status?.calendar?.error ? `Calendar: ${out.status.calendar.error}` : `${out.calendar.length} upcoming events`);
+  });
+  $('#haTest').onclick = run(async () => {
+    await save(true);
+    const states = await api('POST', '/api/integrations/test', { type: 'homeassistant' });
+    toast(`Connected — ${states.length} entit${states.length === 1 ? 'y' : 'ies'} loaded`);
+    state.settings = await api('GET', '/api/settings');
+    tabSettings(host);
+  });
+  $('#hookTest').onclick = run(async () => {
+    await save(true);
+    if (!$('#hookUrl').value.trim()) throw new Error('Enter a webhook URL first');
+    await api('POST', '/api/integrations/test', { type: 'webhook' });
+    toast('Test notification sent');
+  });
+}
+
+const TABS = { display: tabDisplay, touch: tabTouch, presets: tabPresets, health: tabHealth, deck: tabDeck, schedule: tabSchedule, widgets: tabWidgets, settings: tabSettings };
+
+function renderTab() {
+  const host = document.getElementById('tabHost');
+  if (!state.snapshot) return;
+  (TABS[state.tab] || tabDisplay)(host);
+  bindCommon(host);
+}
+
+function bindCommon(host) {
+  $$('[data-hw]', host).forEach((inp) => {
+    inp.oninput = () => { inp.nextElementSibling.textContent = inp.value; };
+    inp.onchange = run(async () => { await api('POST', '/api/hardware/settings', { [inp.dataset.hw]: Number(inp.value) }); });
+  });
+  $$('[data-kelvin]', host).forEach((inp) => {
+    inp.oninput = () => { inp.nextElementSibling.textContent = `${inp.value}K`; };
+    inp.onchange = run(async () => { await api('POST', '/api/hardware/kelvin', { kelvin: Number(inp.value) }); });
+  });
+  $$('[data-hw-sel]', host).forEach((sel) => {
+    sel.onchange = run(async () => { await api('POST', '/api/hardware/settings', { [sel.dataset.hwSel]: sel.value }); toast('Updated'); });
+  });
+  $$('[data-hw-tog]', host).forEach((btn) => {
+    btn.onclick = run(async () => { await api('POST', '/api/hardware/settings', { [btn.dataset.hwTog]: btn.dataset.cur === 'on' ? 'off' : 'on' }); await loadSnapshot(); });
+  });
+  $$('[data-hw-tog-rot]', host).forEach((btn) => {
+    btn.onclick = run(async () => { await api('POST', '/api/hardware/settings', { rotate: btn.dataset.cur === '180' ? '0' : '180' }); await loadSnapshot(); });
+  });
+  $$('[data-goto]', host).forEach((a) => { a.onclick = (e) => { e.preventDefault(); selectTab(a.dataset.goto); }; });
+}
+
+function selectTab(tab) {
+  state.tab = tab;
+  $$('.cc-nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  if (tab === 'deck') state.deckDraft = null;
+  if (tab === 'schedule') state.scheduleDraft = null;
+  renderTab();
+}
+
+$$('.cc-nav-btn').forEach((btn) => { btn.onclick = () => selectTab(btn.dataset.tab); });
+
+loadSnapshot().catch((e) => toast(e.message));

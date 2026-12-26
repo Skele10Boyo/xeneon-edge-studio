@@ -6,7 +6,7 @@
 #>
 param(
   [switch]$DryRun,
-  [string]$BackupDir = (Join-Path $env:APPDATA 'XeneonSovereign\backups')
+  [string]$BackupDir = (Join-Path $env:APPDATA 'EdgeStudio\backups')
 )
 
 $ErrorActionPreference = 'Stop'

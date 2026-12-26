@@ -67,12 +67,24 @@ export class HealthMonitor extends EventEmitter {
     };
   }
 
+  /** Update alert thresholds / enable flags from the Settings UI. */
+  updateRules(patches = []) {
+    for (const patch of patches) {
+      const rule = this.rules.find((r) => r.id === patch.id);
+      if (!rule) continue;
+      if (Number.isFinite(Number(patch.threshold))) rule.threshold = Number(patch.threshold);
+      if (patch.enabled !== undefined) rule.enabled = Boolean(patch.enabled);
+    }
+    return this.rules.map((r) => ({ ...r }));
+  }
+
   _extractMetrics(snap) {
-    const cpuTempC = Number(snap?.cpu?.tempC ?? 45);
+    const num = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v));
+    const cpuTempC = num(snap?.cpu?.tempC);
     const cpuLoadPct = Number(snap?.cpu?.loadPct ?? 0);
     const ramUsedPct = Number(snap?.memory?.usedPct ?? 0);
     const gpu0 = snap?.gpus?.[0] || {};
-    const gpuTempC = Number(gpu0.tempC ?? 40);
+    const gpuTempC = num(gpu0.tempC);
     const gpuLoadPct = Number(gpu0.loadPct ?? 0);
     const gpuPowerW = Number(gpu0.powerW ?? 0);
     const disks = Array.isArray(snap?.disks) ? snap.disks : [];
@@ -81,8 +93,8 @@ export class HealthMonitor extends EventEmitter {
     const totalReadErrors = disks.reduce((sum, d) => sum + Number(d.readErrors ?? 0), 0);
     const unhealthyDisks = disks.filter((d) => d.healthStatus && String(d.healthStatus).toLowerCase() !== 'healthy').length;
     const net = snap?.network || {};
-    const cloudflareMs = Number(net.cloudflareMs ?? 12);
-    const jitterMs = Number(net.jitterMs ?? 1);
+    const pingMs = num(net.pingMs);
+    const jitterMs = num(net.jitterMs);
     const lossPct = Number(net.lossPct ?? 0);
 
     return {
@@ -96,7 +108,7 @@ export class HealthMonitor extends EventEmitter {
       maxDiskWearPct,
       totalReadErrors,
       unhealthyDisks,
-      cloudflareMs,
+      pingMs,
       jitterMs,
       lossPct,
     };
@@ -104,8 +116,8 @@ export class HealthMonitor extends EventEmitter {
 
   _computeScore(m) {
     let thermal = 100;
-    if (m.cpuTempC > 65) thermal -= (m.cpuTempC - 65) * 1.9;
-    if (m.gpuTempC > 65) thermal -= (m.gpuTempC - 65) * 1.6;
+    if (m.cpuTempC !== null && m.cpuTempC > 65) thermal -= (m.cpuTempC - 65) * 1.9;
+    if (m.gpuTempC !== null && m.gpuTempC > 65) thermal -= (m.gpuTempC - 65) * 1.6;
     thermal = clamp(Math.round(thermal), 0, 100);
 
     let memory = 100;
@@ -121,8 +133,8 @@ export class HealthMonitor extends EventEmitter {
 
     let network = 100;
     if (m.lossPct > 0) network -= m.lossPct * 6;
-    if (m.jitterMs > 10) network -= (m.jitterMs - 10) * 1.2;
-    if (m.cloudflareMs > 60) network -= (m.cloudflareMs - 60) * 0.35;
+    if (m.jitterMs !== null && m.jitterMs > 10) network -= (m.jitterMs - 10) * 1.2;
+    if (m.pingMs !== null && m.pingMs > 60) network -= (m.pingMs - 60) * 0.35;
     network = clamp(Math.round(network), 0, 100);
 
     let compute = 100;
@@ -141,14 +153,14 @@ export class HealthMonitor extends EventEmitter {
 
   _buildRecommendations(m, subScores) {
     const recs = [];
-    if (subScores.thermal < 75) recs.push('Inspect cooling airflow, AIO pump curve, and fan dust filters — peak thermals are elevated.');
+    if (subScores.thermal < 75) recs.push('Temperatures are running high — check case airflow, fan curves, and dust filters.');
     if (m.maxDiskWearPct > 50 || m.totalReadErrors > 0 || m.unhealthyDisks > 0) {
       recs.push('Back up critical files immediately and verify SMART endurance/read-error counters on aging storage drives.');
     }
-    if (m.minDiskFreePct < 15) recs.push('Free space on low-headroom volumes to maintain NVMe write-amplification efficiency.');
-    if (subScores.memory < 75) recs.push('Review high-memory background processes in the Watchdog widget to prevent paging stalls.');
+    if (m.minDiskFreePct < 15) recs.push('Free up space on nearly full drives — SSDs slow down and wear faster when almost full.');
+    if (subScores.memory < 75) recs.push('Close or restart memory-heavy apps (see the Top Processes tile) to avoid slowdowns from paging.');
     if (subScores.network < 75) recs.push('Check Ethernet/Wi-Fi link stability, router QoS, or ISP packet loss.');
-    if (!recs.length) recs.push('All thermals, memory pressure, SMART endurance, and network stability metrics are within optimal tolerances.');
+    if (!recs.length) recs.push('Everything looks healthy: temperatures, memory, storage, and network are all in normal ranges.');
     return recs;
   }
 
@@ -157,18 +169,19 @@ export class HealthMonitor extends EventEmitter {
     const m = this._extractMetrics(snapshot);
     const scored = this._computeScore(m);
 
-    this.peaks.cpuTempC = Math.max(this.peaks.cpuTempC, m.cpuTempC);
-    this.peaks.gpuTempC = Math.max(this.peaks.gpuTempC, m.gpuTempC);
+    this.peaks.cpuTempC = Math.max(this.peaks.cpuTempC, m.cpuTempC ?? 0);
+    this.peaks.gpuTempC = Math.max(this.peaks.gpuTempC, m.gpuTempC ?? 0);
     this.peaks.cpuLoadPct = Math.max(this.peaks.cpuLoadPct, m.cpuLoadPct);
     this.peaks.gpuLoadPct = Math.max(this.peaks.gpuLoadPct, m.gpuLoadPct);
     this.peaks.ramUsedPct = Math.max(this.peaks.ramUsedPct, m.ramUsedPct);
     this.peaks.maxPowerW = Math.max(this.peaks.maxPowerW, m.gpuPowerW);
-    this.peaks.maxPingMs = Math.max(this.peaks.maxPingMs, m.cloudflareMs);
+    this.peaks.maxPingMs = Math.max(this.peaks.maxPingMs, m.pingMs ?? 0);
 
     const newAlerts = [];
     for (const rule of this.rules) {
       const val = m[rule.metric];
-      const triggered = rule.op === '>' ? val > rule.threshold : val < rule.threshold;
+      const triggered = rule.enabled !== false && val !== null && val !== undefined
+        && (rule.op === '>' ? val > rule.threshold : val < rule.threshold);
       if (triggered) {
         const alertObj = {
           id: rule.id,
@@ -213,7 +226,7 @@ export class HealthMonitor extends EventEmitter {
       gpuPowerW: m.gpuPowerW,
       rxKbps: Number(snapshot?.network?.rxKbps ?? 0),
       txKbps: Number(snapshot?.network?.txKbps ?? 0),
-      cloudflareMs: m.cloudflareMs,
+      pingMs: m.pingMs,
       lossPct: m.lossPct,
     });
     if (this.history.length > this.historyCapacity) this.history.shift();
@@ -277,13 +290,13 @@ export class HealthMonitor extends EventEmitter {
     const procs = summary.latestSnapshot?.processes || [];
 
     if (format === 'json') {
-      return JSON.stringify({ schema: 'xeneon-sovereign-health-report-v1', generatedAt, summary, disks, gpus, processes: procs }, null, 2);
+      return JSON.stringify({ schema: 'edge-studio-health-report-v1', generatedAt, summary, disks, gpus, processes: procs }, null, 2);
     }
 
     if (format === 'markdown') {
       const diskRows = disks.map((d) => `| ${d.model} | ${d.healthStatus || 'Unknown'} | ${d.freePct ?? '-'}% | ${d.tempC ?? '-'}°C | ${d.wearPct ?? '-'}% | ${d.readErrors ?? 0} |`).join('\n');
       return [
-        '# Xeneon Sovereign PC Health Report',
+        '# Edge Studio PC Health Report',
         `- **Generated:** ${generatedAt}`,
         `- **Overall Score:** ${summary.score}/100 (${summary.grade})`,
         `- **Sub-Scores:** Thermal ${summary.subScores.thermal} · Storage ${summary.subScores.storage} · Memory ${summary.subScores.memory} · Network ${summary.subScores.network} · Compute ${summary.subScores.compute}`,
@@ -307,7 +320,7 @@ export class HealthMonitor extends EventEmitter {
     const cpuChart = buildSvgSparkline(hist.map((h) => h.cpuLoadPct), '#38bdf8', 100);
     const tempChart = buildSvgSparkline(hist.map((h) => h.cpuTempC), '#f59e0b', 100);
     const ramChart = buildSvgSparkline(hist.map((h) => h.ramUsedPct), '#a78bfa', 100);
-    const pingChart = buildSvgSparkline(hist.map((h) => h.cloudflareMs), '#10b981', 50);
+    const pingChart = buildSvgSparkline(hist.map((h) => h.pingMs), '#10b981', 50);
 
     const diskHtml = disks.map((d) => `
       <tr>
@@ -328,7 +341,7 @@ export class HealthMonitor extends EventEmitter {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Xeneon Sovereign PC Health Report</title>
+<title>Edge Studio PC Health Report</title>
 <style>
   body { margin:0; padding:32px; background:#090c12; color:#e6edf7; font-family:Inter,Segoe UI,system-ui,sans-serif; }
   .wrap { max-width:1060px; margin:0 auto; }
@@ -353,7 +366,7 @@ export class HealthMonitor extends EventEmitter {
   <div class="wrap">
     <header>
       <div>
-        <h1 style="margin:0;font-size:26px;">Xeneon Sovereign — PC Health Report</h1>
+        <h1 style="margin:0;font-size:26px;">Edge Studio — PC Health Report</h1>
         <div style="color:#8892a6;margin-top:4px;">Generated ${escapeHtml(generatedAt)} · ${summary.samples} telemetry samples</div>
       </div>
       <div style="text-align:right;">

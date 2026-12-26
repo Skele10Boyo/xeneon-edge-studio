@@ -3,48 +3,51 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Xeneon Sovereign — 2560×720 Touch Cockpit</title>
+  <title>Edge Studio</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body data-theme="obsidian-ember">
   <div class="cockpit-root">
-    <nav class="rail" aria-label="Cockpit Navigation">
-      <div class="brand-mark" title="Xeneon Sovereign">XS</div>
+    <nav class="rail" aria-label="Pages">
+      <div class="brand-mark" title="Edge Studio">ES</div>
       <div id="railPages"></div>
       <div class="rail-spacer"></div>
-      <button class="rail-btn" id="btnEditGrid" title="Edit 12×3 Grid Layout">
+      <button class="rail-btn" id="btnEditGrid" title="Rearrange tiles">
         <span class="ico">✎</span><span>Edit</span>
       </button>
-      <button class="rail-btn" id="btnTouchLock" title="Clean-Screen Touch Lock">
-        <span class="ico">🔒</span><span>Lock</span>
+      <button class="rail-btn" id="btnResetLayout" title="Reset tile layout">
+        <span class="ico">↺</span><span>Reset</span>
       </button>
-      <a class="rail-btn" href="/control" title="Open Desktop Control Center" style="text-decoration:none;">
-        <span class="ico">⚙</span><span>Control</span>
+      <button class="rail-btn" id="btnTouchLock" title="Cleaning mode (ignores touches)">
+        <span class="ico">🧽</span><span>Clean</span>
+      </button>
+      <a class="rail-btn" href="/control" title="Open Control Center" style="text-decoration:none;">
+        <span class="ico">⚙</span><span>Settings</span>
       </a>
     </nav>
 
     <div class="cockpit-main">
       <header class="cockpit-header">
         <div class="hdr-left">
-          <span class="hdr-title" id="hdrPageTitle">SYSTEM &amp; HARDWARE</span>
+          <span class="hdr-title" id="hdrPageTitle">System</span>
           <span class="pill ok" id="healthPill"><span class="dot"></span><span id="healthPillText">Health --</span></span>
-          <span class="pill" id="sonoraPill" title="Sonora Coexistence Mode">♫ Sonora DSP Standby</span>
+          <span class="pill" id="sonoraPill" title="Sonora status">♫ Sonora</span>
         </div>
         <div class="hdr-center">
           <select class="select-sm" id="presetSelect" aria-label="Active Preset"></select>
-          <select class="select-sm" id="layoutSelect" aria-label="Strip Layout Mode">
-            <option value="full">Full 2560×720</option>
-            <option value="left-dock">Left Split 1280×720</option>
-            <option value="right-dock">Right Split 1280×720</option>
-            <option value="ribbon">Ribbon 2560×120</option>
-            <option value="portrait">Portrait 720×2560</option>
+          <select class="select-sm" id="layoutSelect" aria-label="Layout">
+            <option value="full">Full width</option>
+            <option value="left-dock">Left half</option>
+            <option value="right-dock">Right half</option>
+            <option value="ribbon">Thin ribbon</option>
+            <option value="portrait">Portrait</option>
           </select>
           <button class="btn" id="btnDockSonora">Dock Sonora</button>
         </div>
         <div class="hdr-right">
-          <button class="pill accent" id="btnThemeCycle" title="Cycle Theme">Theme: Obsidian</button>
+          <button class="pill accent" id="btnThemeCycle" title="Change theme">Theme</button>
           <span class="pill" id="clockPill">--:--</span>
-          <button class="btn danger" id="btnBlank">Blank</button>
+          <button class="btn danger" id="btnBlank">Screen off</button>
         </div>
       </header>
 
@@ -52,11 +55,11 @@
     </div>
   </div>
 
-  <!-- 3-Second Hold Clean-Screen Lock Overlay -->
+  <!-- Cleaning mode overlay -->
   <div id="touchLockOverlay" class="touch-lock-overlay hidden">
-    <div style="font-size:28px;font-weight:800;letter-spacing:.06em;">SCREEN CLEAN LOCK ACTIVE</div>
-    <div style="color:var(--muted);font-size:14px;">Touch input disabled for wiping the glass. Hold button below for 2 seconds to unlock.</div>
-    <button class="btn primary touch" id="btnUnlockHold" style="min-width:220px;">Hold to Unlock (0%)</button>
+    <div style="font-size:28px;font-weight:800;">Cleaning mode</div>
+    <div style="color:var(--muted);font-size:14px;">Touches are ignored so you can wipe the screen. Hold the button for 2 seconds to exit.</div>
+    <button class="btn primary touch" id="btnUnlockHold" style="min-width:220px;">Hold to exit</button>
   </div>
 
   <div id="toast" class="toast hidden"></div>

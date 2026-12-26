@@ -177,14 +177,14 @@ export function verifySingleLostKeySafety(keys, dcrActive = false) {
     base = pressOsdKeyInModel(base, key);
   }
 
-  // Exhaustive single-lost-key simulation across every key in fullRun
+  // Simulate dropping each key in fullRun in turn
   for (let lost = 0; lost < fullRun.length; lost += 1) {
     const variant = fullRun.filter((_, idx) => idx !== lost);
     try {
       walkChecked(openedState(dcrActive), variant);
     } catch (err) {
       throw new SafetyRefusedError(
-        `Single-lost-key safety check failed when dropping key #${lost + 1} (${fullRun[lost]}): ${err.message}`,
+        `Dropped-key safety check failed when dropping key #${lost + 1} (${fullRun[lost]}): ${err.message}`,
         'OSD_LOST_KEY_UNSAFE',
       );
     }

@@ -105,7 +105,7 @@ function openControlCenter() {
     minHeight: 680,
     backgroundColor: '#090c12',
     icon: appIcon || undefined,
-    title: 'Xeneon Sovereign — Control Center',
+    title: 'Edge Studio — Control Center',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -136,14 +136,14 @@ app.whenReady().then(async () => {
     tray = null;
   }
   if (tray) {
-    tray.setToolTip('Xeneon Sovereign — Edge Unlocker');
+    tray.setToolTip('Edge Studio');
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Open Control Center', click: () => openControlCenter() },
-      { label: 'Dock Sonora Split (1280×720)', click: async () => applyGeometryToWindow((await server.services.sonora.snapSonoraBesideCockpit('left-dock')).layout) },
-      { label: 'Full Strip (2560×720)', click: () => applyGeometryToWindow(server.services.sonora.setLayoutMode('full')) },
+      { label: 'Dashboard left, Sonora right', click: async () => applyGeometryToWindow((await server.services.sonora.snapSonoraBesideCockpit('left-dock')).layout) },
+      { label: 'Dashboard full width', click: () => applyGeometryToWindow(server.services.sonora.setLayoutMode('full')) },
       { type: 'separator' },
-      { label: 'Emergency Unblank', click: () => server.services.hw.unblank() },
-      { label: 'Quit Xeneon Sovereign', click: () => app.quit() },
+      { label: 'Turn Edge screen back on', click: () => server.services.hw.unblank() },
+      { label: 'Quit Edge Studio', click: () => app.quit() },
     ]));
   }
 

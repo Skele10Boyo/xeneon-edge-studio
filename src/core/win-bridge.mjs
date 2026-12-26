@@ -37,22 +37,26 @@ export class PlatformBridge {
     this.virtualDevice = opts.virtualDevice || new VirtualXeneonDevice();
     this.forceVirtual = Boolean(opts.forceVirtual);
     this.mode = 'virtual';
+    // nativeHost = the Windows helper daemon is running (audio, media, telemetry work even if the Edge is unplugged)
+    this.nativeHost = false;
     this._psProc = null;
+    this._prevWinNet = null;
+    this._prevProcCpu = new Map();
     this._rpcSeq = 0;
     this._pending = new Map();
     this._stdoutBuf = '';
     this._prevCpu = sampleCpuTimes();
     this._lastNet = null;
     this._lastNetAt = 0;
-    this._netPingCache = { gatewayMs: 0.8, cloudflareMs: 11.4, jitterMs: 1.2, lossPct: 0, checkedAt: 0 };
-    this._touchState = { noActivate: true, cursorGuard: true, digimonMapped: true };
+        this._touchState = { noActivate: true, cursorGuard: true, digimonMapped: true };
   }
 
   async init() {
     if (process.platform === 'win32' && !this.forceVirtual && fs.existsSync(WIN_DAEMON_PATH)) {
       try {
         await this._startWinDaemon();
-        const probe = await this._rpc('hid_probe');
+        const probe = await this._rpc('hid_probe', {}, 20000);
+        this.nativeHost = true;
         if (probe?.hidConnected || probe?.ddcConnected) {
           this.mode = 'win32-native';
         }
@@ -60,7 +64,7 @@ export class PlatformBridge {
         this.mode = 'virtual';
       }
     }
-    return { mode: this.mode, platform: process.platform };
+    return { mode: this.mode, nativeHost: this.nativeHost, platform: process.platform };
   }
 
   _startWinDaemon() {
@@ -184,7 +188,7 @@ export class PlatformBridge {
   }
 
   async getTouchDiagnostics() {
-    if (this.mode === 'win32-native') {
+    if (this.nativeHost) {
       const digimon = await this._rpc('touch_inspect_digimon');
       return { ...this._touchState, digimon };
     }
@@ -203,28 +207,28 @@ export class PlatformBridge {
   async setTouchGuard({ noActivate, cursorGuard, rect }) {
     if (typeof noActivate === 'boolean') this._touchState.noActivate = noActivate;
     if (typeof cursorGuard === 'boolean') this._touchState.cursorGuard = cursorGuard;
-    if (this.mode === 'win32-native' && rect) {
+    if (this.nativeHost && rect) {
       await this._rpc('touch_set_cursor_guard', { enable: this._touchState.cursorGuard, rect });
     }
     return { ...this._touchState };
   }
 
   async setWindowNoActivate(hwnd, enable) {
-    if (this.mode === 'win32-native' && hwnd) {
+    if (this.nativeHost && hwnd) {
       return this._rpc('touch_set_noactivate', { hwnd, enable });
     }
     return { ok: true, emulated: true, enable };
   }
 
   async snapExternalWindow(processName, bounds) {
-    if (this.mode === 'win32-native') {
+    if (this.nativeHost) {
       return this._rpc('window_snap_external', { processName, ...bounds });
     }
     return { ok: true, emulated: true, processName, bounds };
   }
 
   async getAudioState() {
-    if (this.mode === 'win32-native') {
+    if (this.nativeHost) {
       return this._rpc('audio_get_sessions');
     }
     return this._virtualAudioState();
@@ -234,12 +238,12 @@ export class PlatformBridge {
     if (!this._audio) {
       this._audio = {
         default: {
-          name: 'Sonora DSP Bridge (Virtual Cable)',
+          name: 'Demo Output Device',
           id: '{0.0.0.00000000}.{sonora-dsp-bridge}',
           volume: 74,
           muted: false,
           peak: 0.31,
-          sonoraDspActive: true,
+          sonoraDspActive: false,
         },
         micMuted: false,
         sessions: [
@@ -257,14 +261,14 @@ export class PlatformBridge {
 
   async setMasterVolume(volume) {
     const v = Math.max(0, Math.min(100, Math.round(Number(volume) || 0)));
-    if (this.mode === 'win32-native') return this._rpc('audio_set_master_volume', { volume: v });
+    if (this.nativeHost) return this._rpc('audio_set_master_volume', { volume: v });
     this._virtualAudioState();
     this._audio.default.volume = v;
     return { ok: true, volume: v };
   }
 
   async setSessionVolume(sessionId, volume, muted) {
-    if (this.mode === 'win32-native') {
+    if (this.nativeHost) {
       return this._rpc('audio_set_session', {
         id: sessionId,
         volume: volume !== undefined ? Math.max(0, Math.min(100, Math.round(Number(volume) || 0))) : undefined,
@@ -283,7 +287,7 @@ export class PlatformBridge {
   async sendMediaTransport(action) {
     const allowed = new Set(['prev', 'toggle', 'next']);
     if (!allowed.has(action)) throw new Error(`Invalid media action '${action}'`);
-    if (this.mode === 'win32-native') {
+    if (this.nativeHost) {
       return this._rpc('media_transport', { action });
     }
     this._mediaPlaying = this._mediaPlaying ?? true;
@@ -294,24 +298,114 @@ export class PlatformBridge {
   async terminateProcess(pid) {
     const num = Number(pid);
     if (!Number.isInteger(num) || num <= 4) throw new Error(`Refusing invalid or protected PID ${pid}`);
-    if (this.mode === 'win32-native') {
+    if (this.nativeHost) {
       return this._rpc('process_terminate', { pid: num });
     }
     return { ok: true, pid: num, emulated: true };
   }
 
   async toggleMicMute() {
-    if (this.mode === 'win32-native') return this._rpc('audio_toggle_mic_mute');
+    if (this.nativeHost) return this._rpc('audio_toggle_mic_mute');
     this._virtualAudioState();
     this._audio.micMuted = !this._audio.micMuted;
     return { ok: true, muted: this._audio.micMuted };
   }
 
+  async toggleMasterMute() {
+    if (this.nativeHost) return this._rpc('audio_toggle_master_mute');
+    this._virtualAudioState();
+    this._audio.default.muted = !this._audio.default.muted;
+    return { ok: true, muted: this._audio.default.muted };
+  }
+
   async collectTelemetry() {
-    if (this.mode === 'win32-native') {
-      return this._rpc('telemetry_snapshot');
+    if (this.nativeHost) {
+      const raw = await this._rpc('telemetry_snapshot', {}, 10000);
+      return this._normalizeWinTelemetry(raw);
     }
     return this._collectPosixTelemetry();
+  }
+
+  async getNowPlayingArtwork() {
+    if (!this.nativeHost) return null;
+    try {
+      const r = await this._rpc('media_artwork', {}, 5000);
+      return r?.base64 ? { mime: r.mime || 'image/png', data: Buffer.from(r.base64, 'base64') } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Fills gaps in the PowerShell snapshot with Node-side math (per-core load, rates, per-process CPU%). */
+  _normalizeWinTelemetry(raw = {}) {
+    const now = Date.now();
+    const curCpu = sampleCpuTimes();
+    const perCore = curCpu.map((c, idx) => {
+      const p = this._prevCpu[idx] || c;
+      const dTotal = Math.max(1, c.total - p.total);
+      const dIdle = Math.max(0, c.idle - p.idle);
+      return Number((((dTotal - dIdle) / dTotal) * 100).toFixed(1));
+    });
+    this._prevCpu = curCpu;
+    const avg = perCore.length ? perCore.reduce((a, b) => a + b, 0) / perCore.length : 0;
+    const cores = curCpu.length || 1;
+
+    let rxKbps = 0;
+    let txKbps = 0;
+    const rx = Number(raw.net?.rxBytes);
+    const tx = Number(raw.net?.txBytes);
+    if (Number.isFinite(rx) && Number.isFinite(tx)) {
+      if (this._prevWinNet) {
+        const dt = Math.max(0.2, (now - this._prevWinNet.at) / 1000);
+        rxKbps = Math.max(0, Math.round(((rx - this._prevWinNet.rx) * 8) / 1000 / dt));
+        txKbps = Math.max(0, Math.round(((tx - this._prevWinNet.tx) * 8) / 1000 / dt));
+      }
+      this._prevWinNet = { rx, tx, at: now };
+    }
+
+    const nextProc = new Map();
+    const processes = (raw.processes || []).map((p) => {
+      const prev = this._prevProcCpu.get(p.pid);
+      let cpuPct = null;
+      if (prev && Number.isFinite(p.cpuSec)) {
+        const dt = Math.max(0.2, (now - prev.at) / 1000);
+        cpuPct = Number(Math.max(0, ((p.cpuSec - prev.cpuSec) / dt / cores) * 100).toFixed(1));
+      }
+      nextProc.set(p.pid, { cpuSec: p.cpuSec, at: now });
+      return { ...p, cpuPct };
+    });
+    this._prevProcCpu = nextProc;
+
+    const gpus = Array.isArray(raw.gpus) ? raw.gpus : (raw.gpus ? [raw.gpus] : []);
+    const disks = Array.isArray(raw.disks) ? raw.disks : (raw.disks ? [raw.disks] : []);
+    if (disks[0] && raw.systemVolume) Object.assign(disks[0], { freePct: raw.systemVolume.freePct, usedGb: raw.systemVolume.usedGb });
+
+    return {
+      timestamp: now,
+      platform: 'win32',
+      uptimeSec: Math.round(os.uptime()),
+      hostname: os.hostname(),
+      cpu: {
+        model: os.cpus()[0]?.model?.trim() || 'CPU',
+        cores,
+        loadPct: Number(Number(raw.cpu?.loadPct ?? avg).toFixed(1)),
+        perCore,
+        freqGhz: Number(((os.cpus()[0]?.speed || 0) / 1000).toFixed(2)),
+        tempC: raw.sensors?.cpuTempC ?? null,
+      },
+      memory: raw.memory || {},
+      gpus,
+      disks,
+      fans: raw.sensors?.fans || [],
+      sensorSource: raw.sensors?.source || null,
+      network: { rxKbps, txKbps },
+      processes,
+      foregroundExe: raw.foregroundExe || null,
+      idleMs: raw.idleMs ?? 0,
+      sonora: raw.sonora || {},
+      audio: raw.audio || {},
+      media: raw.media && raw.media.title ? raw.media : null,
+    };
   }
 
   async _collectPosixTelemetry() {
@@ -335,18 +429,18 @@ export class PlatformBridge {
     const usedPct = Number(((usedMem / totalMem) * 100).toFixed(1));
 
     // Read Linux thermal zones if exposed
-    let cpuTempC = 44 + avgLoad * 0.42;
+    let cpuTempC = null;
     try {
       const tz = fs.readFileSync('/sys/class/thermal/thermal_zone0/temp', 'utf8').trim();
       const parsed = Number(tz) / 1000;
       if (parsed > 10 && parsed < 115) cpuTempC = Number(parsed.toFixed(1));
     } catch {
-      cpuTempC = Number(cpuTempC.toFixed(1));
+      // no thermal sensor exposed
     }
 
     // Read /proc/net/dev rates
-    let rxKbps = 420;
-    let txKbps = 110;
+    let rxKbps = 0;
+    let txKbps = 0;
     try {
       const netRaw = fs.readFileSync('/proc/net/dev', 'utf8').split('\n').slice(2);
       let rx = 0;
@@ -409,8 +503,19 @@ export class PlatformBridge {
       // Non-fatal
     }
 
-    const t = Date.now() / 1000;
-    const gpuLoad = Number((18 + Math.abs(Math.sin(t * 0.25)) * 28).toFixed(1));
+    // GPU: only report real numbers (nvidia-smi when present); otherwise leave empty
+    const gpus = [];
+    try {
+      const smi = await execCmd('nvidia-smi', ['--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed', '--format=csv,noheader,nounits'], 1500);
+      if (smi.ok) {
+        for (const line of smi.stdout.trim().split('\n')) {
+          const c = line.split(',').map((x) => x.trim());
+          if (c.length >= 7) gpus.push({ name: c[0], loadPct: Number(c[1]), vramUsedMb: Number(c[2]), vramTotalMb: Number(c[3]), tempC: Number(c[4]), powerW: Number(c[5]) || null, fanPct: Number(c[6]) || null });
+        }
+      }
+    } catch {
+      // no NVIDIA GPU
+    }
     const audio = this._virtualAudioState();
 
     return {
@@ -431,42 +536,26 @@ export class PlatformBridge {
         usedGb,
         totalGb,
       },
-      gpus: [
-        {
-          name: 'Simulated RTX 4090 / Host GPU',
-          loadPct: gpuLoad,
-          vramUsedMb: Math.round(4820 + gpuLoad * 42),
-          vramTotalMb: 24576,
-          tempC: Number((46 + gpuLoad * 0.34).toFixed(1)),
-          powerW: Number((82 + gpuLoad * 2.1).toFixed(1)),
-          fanPct: Math.round(30 + gpuLoad * 0.45),
-        },
-      ],
+      gpus,
       disks: [
         {
           model: 'System Volume (/)',
-          mediaType: 'NVMe SSD',
+          mediaType: 'Volume',
           healthStatus: 'Healthy',
           sizeGb: diskTotalGb,
           usedGb: diskUsedGb,
           freePct: diskFreePct,
-          tempC: 37,
-          wearPct: 3,
+          tempC: null,
+          wearPct: null,
           readErrors: 0,
-          readMBps: Number((12 + Math.abs(Math.sin(t * 0.4)) * 38).toFixed(1)),
-          writeMBps: Number((4 + Math.abs(Math.cos(t * 0.3)) * 18).toFixed(1)),
         },
       ],
       network: {
         rxKbps,
         txKbps,
-        gatewayMs: this._netPingCache.gatewayMs,
-        cloudflareMs: Number((this._netPingCache.cloudflareMs + Math.sin(t * 0.5) * 1.1).toFixed(1)),
-        jitterMs: this._netPingCache.jitterMs,
-        lossPct: this._netPingCache.lossPct,
       },
       processes,
-      foregroundExe: 'Desktop',
+      foregroundExe: null,
       idleMs: 0,
       sonora: {
         running: false,
@@ -477,14 +566,7 @@ export class PlatformBridge {
         ...audio.default,
         micMuted: audio.micMuted,
       },
-      media: {
-        title: 'Midnight Signal (Studio Master)',
-        artist: 'Klangwerk Collective',
-        album: 'Sub-Bass Horizons',
-        playing: true,
-        positionSec: Math.floor(t % 218),
-        durationSec: 218,
-      },
+      media: null,
     };
   }
 }

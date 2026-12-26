@@ -81,7 +81,7 @@ test('HealthMonitor scores vitals 0-100, triggers cooldown-guarded alerts, and e
     memory: { usedPct: 38, usedGb: 12.2, totalGb: 32 },
     gpus: [{ name: 'RTX 4090', loadPct: 18, tempC: 45, powerW: 65, vramUsedMb: 3200, vramTotalMb: 24576 }],
     disks: [{ model: 'NVMe 990 Pro', healthStatus: 'Healthy', sizeGb: 2000, freePct: 68, tempC: 36, wearPct: 2, readErrors: 0 }],
-    network: { rxKbps: 1200, txKbps: 300, gatewayMs: 0.7, cloudflareMs: 11.2, jitterMs: 1.0, lossPct: 0 },
+    network: { rxKbps: 1200, txKbps: 300, pingMs: 11.2, jitterMs: 1.0, lossPct: 0 },
   });
   assert.ok(healthy.score >= 92, `Expected healthy score >=92, got ${healthy.score}`);
   assert.equal(healthy.alerts.length, 0);
@@ -92,7 +92,7 @@ test('HealthMonitor scores vitals 0-100, triggers cooldown-guarded alerts, and e
     memory: { usedPct: 94, usedGb: 30.1, totalGb: 32 },
     gpus: [{ name: 'RTX 4090', loadPct: 99, tempC: 89, powerW: 440, vramUsedMb: 23000, vramTotalMb: 24576 }],
     disks: [{ model: 'Old SSD', healthStatus: 'Warning', sizeGb: 1000, freePct: 5, tempC: 69, wearPct: 84, readErrors: 12 }],
-    network: { rxKbps: 400, txKbps: 90, gatewayMs: 8.5, cloudflareMs: 140, jitterMs: 38, lossPct: 12 },
+    network: { rxKbps: 400, txKbps: 90, pingMs: 140, jitterMs: 38, lossPct: 12 },
   });
   assert.ok(degraded.score < 50, `Expected degraded score <50, got ${degraded.score}`);
   assert.ok(degraded.alerts.length >= 3);
@@ -104,14 +104,14 @@ test('HealthMonitor scores vitals 0-100, triggers cooldown-guarded alerts, and e
     memory: { usedPct: 94, usedGb: 30.1, totalGb: 32 },
     gpus: [{ name: 'RTX 4090', loadPct: 99, tempC: 89, powerW: 440, vramUsedMb: 23000, vramTotalMb: 24576 }],
     disks: [{ model: 'Old SSD', healthStatus: 'Warning', sizeGb: 1000, freePct: 5, tempC: 69, wearPct: 84, readErrors: 12 }],
-    network: { rxKbps: 400, txKbps: 90, gatewayMs: 8.5, cloudflareMs: 140, jitterMs: 38, lossPct: 12 },
+    network: { rxKbps: 400, txKbps: 90, pingMs: 140, jitterMs: 38, lossPct: 12 },
   });
   assert.equal(repeat.newAlerts.length, 0);
 
   const html = hm.generateHealthReport({ format: 'html' });
   assert.ok(html.includes('<!DOCTYPE html>') && html.includes('<svg') && html.includes('Old SSD'));
   const md = hm.generateHealthReport({ format: 'markdown' });
-  assert.ok(md.includes('# Xeneon Sovereign PC Health Report') && md.includes('Old SSD'));
+  assert.ok(md.includes('# Edge Studio PC Health Report') && md.includes('Old SSD'));
   const json = JSON.parse(hm.generateHealthReport({ format: 'json' }));
   assert.ok(typeof json.summary.score === 'number' && json.summary.recommendations.length > 0);
 });

@@ -1,8 +1,8 @@
 {
-  "name": "xeneon-sovereign",
-  "productName": "Xeneon Sovereign",
-  "version": "1.0.0",
-  "description": "Standalone zero-iCUE Windows 11 Corsair Xeneon Edge hardware unlocker, focus-safe touch cockpit, preset orchestrator, and PC health monitoring studio.",
+  "name": "edge-studio",
+  "productName": "Edge Studio",
+  "version": "1.1.0",
+  "description": "Windows 11 control app for the Corsair Xeneon Edge: display settings, touch dashboard, presets, and PC health monitoring — no iCUE required.",
   "type": "module",
   "main": "src/electron/main.cjs",
   "bin": {
@@ -27,8 +27,8 @@
   },
   "license": "MIT",
   "build": {
-    "appId": "com.xeneon.sovereign",
-    "productName": "Xeneon Sovereign",
+    "appId": "com.edgestudio.app",
+    "productName": "Edge Studio",
     "directories": {
       "output": "dist"
     },

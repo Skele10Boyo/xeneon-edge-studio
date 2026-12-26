@@ -1,7 +1,7 @@
 import { createXeneonServer } from './src/server/api-server.mjs';
 
 const srv = await createXeneonServer();
-console.log(`Xeneon Sovereign running at ${srv.url}`);
+console.log(`Edge Studio running at ${srv.url}`);
 console.log(`  Touch Cockpit (2560x720):  ${srv.url}/cockpit`);
 console.log(`  Desktop Control Center:    ${srv.url}/control`);
 console.log(`  Hardware mode:             ${srv.services.bridge.mode}`);

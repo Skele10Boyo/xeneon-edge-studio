@@ -75,7 +75,7 @@ async function capturePage(browserWsUrl, url, width, height, outPath, actions = 
 
 import os from 'node:os';
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'xeneon-ui-verify-'));
-const srv = await createXeneonServer({ port: 0, host: '127.0.0.1', dataDir: TMP_DATA, forceVirtual: true, keySpacingMs: 0, pollIntervalMs: 1200 });
+const srv = await createXeneonServer({ port: 0, host: '127.0.0.1', dataDir: TMP_DATA, forceVirtual: true, keySpacingMs: 0, pollIntervalMs: 1200, backgroundJobs: false });
 const chrome = spawn('/usr/bin/google-chrome', [
   '--headless=new',
   '--no-sandbox',
@@ -93,16 +93,23 @@ try {
     `document.getElementById('btnThemeCycle')?.click(); document.getElementById('btnThemeCycle')?.click()`,
   ]);
   const c3 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1000, path.join(OUT_DIR, 'control-center.png'));
+  const c4 = await capturePage(wsUrl, `${srv.url}/cockpit`, 2560, 720, path.join(OUT_DIR, 'cockpit-desk.png'), [
+    `document.querySelector('button[data-page="productivity"]')?.click()`,
+  ]);
+  const c5 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1400, path.join(OUT_DIR, 'control-settings.png'), [
+    `document.querySelector('[data-tab="settings"]')?.click(); window.scrollTo(0, 420)`,
+  ]);
+  const c6 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1400, path.join(OUT_DIR, 'control-deck.png'), [
+    `document.querySelector('[data-tab="deck"]')?.click(); window.scrollTo(0, 420)`,
+  ]);
+  const c7 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1100, path.join(OUT_DIR, 'control-schedule.png'), [
+    `document.querySelector('[data-tab="schedule"]')?.click(); window.scrollTo(0, 420)`,
+  ]);
 
-  const totalErrs = [
-    ...c1.consoleErrors, ...c1.pageErrors,
-    ...c2.consoleErrors, ...c2.pageErrors,
-    ...c3.consoleErrors, ...c3.pageErrors,
-  ];
+  const results = { 'cockpit-system.png': c1, 'cockpit-audio-sonora.png': c2, 'control-center.png': c3, 'cockpit-desk.png': c4, 'control-settings.png': c5, 'control-deck.png': c6, 'control-schedule.png': c7 };
+  const totalErrs = Object.values(results).flatMap((r) => [...r.consoleErrors, ...r.pageErrors]);
   console.log('UI Verification Results:');
-  console.log(`  cockpit-system.png:       ${c1.consoleErrors.length} console err, ${c1.pageErrors.length} page err`);
-  console.log(`  cockpit-audio-sonora.png: ${c2.consoleErrors.length} console err, ${c2.pageErrors.length} page err`);
-  console.log(`  control-center.png:       ${c3.consoleErrors.length} console err, ${c3.pageErrors.length} page err`);
+  for (const [name, r] of Object.entries(results)) console.log(`  ${name.padEnd(26)} ${r.consoleErrors.length} console err, ${r.pageErrors.length} page err`);
   if (totalErrs.length) {
     console.error('Errors detected:', totalErrs);
     process.exitCode = 1;

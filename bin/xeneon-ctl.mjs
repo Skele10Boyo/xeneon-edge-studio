@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-import { SOVEREIGN_DEFAULTS } from '../src/core/sonora-coexistence.mjs';
+import { APP_DEFAULTS } from '../src/core/sonora-coexistence.mjs';
 
 const args = process.argv.slice(2);
 const wantJson = args.includes('--json');
 const cleanArgs = args.filter((a) => a !== '--json');
-const baseUrl = process.env.XENEON_URL || `http://127.0.0.1:${process.env.XENEON_PORT || SOVEREIGN_DEFAULTS.port}`;
+const baseUrl = process.env.XENEON_URL || `http://127.0.0.1:${process.env.XENEON_PORT || APP_DEFAULTS.port}`;
 
 function emit(ok, command, data, error = null) {
   if (wantJson) {

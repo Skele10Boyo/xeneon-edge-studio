@@ -1,5 +1,5 @@
 import { drawSparkline, drawRadialGauge, drawPassiveAudioViz } from './charts.mjs';
-import { DEFAULT_GRID_PAGES, WIDGET_CATALOG, THEMES } from './widgets.mjs';
+import { DEFAULT_GRID_PAGES, THEMES } from './widgets.mjs';
 
 const state = {
   snapshot: null,
@@ -8,8 +8,20 @@ const state = {
   editMode: false,
   vizMode: 'spectrum',
   timerSec: 25 * 60,
+  timerPreset: 25 * 60,
   timerRunning: false,
+  deckPage: 0,
   history: [],
+  artKey: '',
+  artUrl: '',
+};
+
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const num = (v, digits = 0) => (Number.isFinite(Number(v)) && v !== null ? Number(v).toFixed(digits) : '—');
+const fmtTime = (sec) => {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const m = Math.floor(sec / 60);
+  return `${m}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
 };
 
 function toast(msg) {
@@ -35,6 +47,8 @@ async function api(method, url, body) {
   return res.text();
 }
 
+const run = (fn) => async (...args) => { try { await fn(...args); } catch (e) { toast(e.message); } };
+
 function applyTheme(themeId, customTheme) {
   document.body.dataset.theme = themeId || 'obsidian-ember';
   if (themeId === 'custom-studio' && customTheme) {
@@ -45,7 +59,7 @@ function applyTheme(themeId, customTheme) {
   }
   const t = THEMES.find((x) => x.id === themeId) || THEMES[0];
   const btn = document.getElementById('btnThemeCycle');
-  if (btn) btn.textContent = `Theme: ${t.label.split(' ')[0]}`;
+  if (btn) btn.textContent = t.label;
 }
 
 function applyLayoutClass(mode) {
@@ -59,13 +73,14 @@ function renderRail() {
   const host = document.getElementById('railPages');
   host.innerHTML = state.pages.map((p) => `
     <button class="rail-btn ${p.id === state.activePage ? 'active' : ''}" data-page="${p.id}">
-      <span class="ico">${p.icon || '◈'}</span><span>${p.label}</span>
+      <span class="ico">${p.icon || '◈'}</span><span>${esc(p.label)}</span>
     </button>
   `).join('');
   host.querySelectorAll('button[data-page]').forEach((btn) => {
     btn.onclick = () => {
       state.activePage = btn.dataset.page;
       renderRail();
+      renderHeaderMeta();
       renderGrid();
     };
   });
@@ -75,227 +90,294 @@ function renderHeaderMeta() {
   const s = state.snapshot;
   if (!s) return;
   const activePageObj = state.pages.find((p) => p.id === state.activePage) || state.pages[0];
-  document.getElementById('hdrPageTitle').textContent = `${activePageObj.label.toUpperCase()} · FW ${s.hardware?.firmware || '20250714V1'}`;
+  document.getElementById('hdrPageTitle').textContent = activePageObj.label;
 
-  const h = s.health || { score: 100, grade: 'Optimal' };
+  const h = s.health || { score: 100, grade: 'Good' };
   const pill = document.getElementById('healthPill');
   pill.className = `pill ${h.score >= 80 ? 'ok' : h.score >= 55 ? 'warn' : 'crit'}`;
   document.getElementById('healthPillText').textContent = `Health ${h.score} · ${h.grade}`;
 
   const sp = document.getElementById('sonoraPill');
-  const dsp = s.sonora?.dspActive;
-  sp.className = `pill ${dsp ? 'accent' : ''}`;
-  sp.textContent = dsp ? '♫ Sonora DSP Active (Passive)' : '♫ Sonora Coexistence Ready';
+  const running = s.sonora?.sonoraRunning;
+  sp.className = `pill ${running ? 'accent' : ''}`;
+  sp.textContent = running ? '♫ Sonora running' : '♫ Sonora not running';
 
   const ps = document.getElementById('presetSelect');
-  if (ps.options.length !== s.presets.length) {
-    ps.innerHTML = s.presets.map((p) => `<option value="${p.name}">${p.label}</option>`).join('');
+  const sig = s.presets.map((p) => p.name).join('|');
+  if (ps.dataset.sig !== sig) {
+    ps.innerHTML = s.presets.map((p) => `<option value="${esc(p.name)}">${esc(p.label)}</option>`).join('');
+    ps.dataset.sig = sig;
   }
-  ps.value = s.activePreset || 'battlestation';
+  ps.value = s.activePreset || s.presets[0]?.name || '';
 
   const blankBtn = document.getElementById('btnBlank');
-  blankBtn.textContent = s.hardware?.readable?.powerMode === 'on' ? 'Blank' : 'Wake';
+  blankBtn.textContent = s.hardware?.readable?.powerMode === 'on' ? 'Screen off' : 'Wake';
+}
+
+function tileHdr(title, meta = '') {
+  return `<div class="tile-hdr"><span class="tile-title">${title}</span>${meta ? `<span class="tile-meta">${meta}</span>` : ''}</div>`;
+}
+
+function emptyState(text) {
+  return `<div class="empty-state">${text}</div>`;
+}
+
+function displayControls(s, compact) {
+  const hw = s.hardware?.readable || {};
+  const mo = s.hardware?.menuOnly || {};
+  const slider = (label, key, min, max, val, step = 1, attr = 'data-hw') =>
+    `<div class="slider-row"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${val}" ${attr}="${key}"><span class="val">${val}</span></div>`;
+  const sliders = [
+    slider('Backlight', 'backlight', 0, 100, hw.backlight ?? 80),
+    slider('Brightness', 'brightness', 0, 100, hw.brightness ?? 50),
+    slider('Contrast', 'contrast', 0, 100, hw.contrast ?? 50),
+    slider('White balance', '1', 2500, 9500, hw.estimatedKelvin ?? 6500, 100, 'data-kelvin'),
+    slider('Blue-light filter', 'low-blue-light', 0, 10, mo['low-blue-light'] ?? 0),
+    slider('Sharpness', 'sharpness', 0, 4, hw.sharpness ?? 2),
+  ].join('');
+  const toggles = `
+    <div class="ctrl-grid-3">
+      <select class="select-sm" data-hw-sel="effect" title="Picture mode">
+        ${['standard', 'game', 'movie', 'photo', 'vivid'].map((o) => `<option value="${o}" ${mo.effect === o ? 'selected' : ''}>${o[0].toUpperCase() + o.slice(1)}</option>`).join('')}
+      </select>
+      <button class="btn ${mo.overdrive === 'on' ? 'active' : ''}" data-hw-toggle="overdrive" data-cur="${esc(mo.overdrive)}">Overdrive ${mo.overdrive === 'on' ? 'on' : 'off'}</button>
+      <button class="btn ${mo.dcr === 'on' ? 'active' : ''}" data-hw-toggle="dcr" data-cur="${esc(mo.dcr)}">Dynamic contrast ${mo.dcr === 'on' ? 'on' : 'off'}</button>
+    </div>`;
+  const probe = s.hardware?.probe || {};
+  const conn = probe.mode === 'virtual' ? 'Demo mode' : probe.hidConnected ? 'Connected' : 'Not detected';
+  return `
+    ${tileHdr('Display', conn)}
+    <div class="tile-body" ${compact ? 'style="justify-content:center;"' : ''}>
+      <div class="${compact ? 'ctrl-grid-3' : 'ctrl-grid'}">${sliders}</div>
+      ${toggles}
+      ${compact ? '' : `<div class="osd-pad">
+        <button class="btn" data-osd="open">Menu</button>
+        <button class="btn" data-osd-key="left">◀</button>
+        <button class="btn" data-osd-key="right">▶</button>
+        <button class="btn" data-osd-key="select">OK</button>
+      </div>`}
+    </div>`;
 }
 
 function widgetHtml(widgetId, rowSpan = 2) {
   const s = state.snapshot;
-  const hw = s.hardware?.readable || {};
-  const mo = s.hardware?.menuOnly || {};
   const t = s.telemetry || {};
-  const gpu = t.gpus?.[0] || { name: 'GPU', loadPct: 0, vramUsedMb: 0, vramTotalMb: 24576, tempC: 0, powerW: 0, fanPct: 0 };
-  const disk = t.disks?.[0] || { model: 'NVMe', sizeGb: 0, freePct: 50, tempC: 0, wearPct: 0, healthStatus: 'Healthy', readMBps: 0, writeMBps: 0 };
-  const net = t.network || { rxKbps: 0, txKbps: 0, gatewayMs: 0, cloudflareMs: 0, jitterMs: 0, lossPct: 0 };
-  const h = s.health || { score: 100, grade: 'Optimal', subScores: {}, alerts: [] };
+  const gpu = t.gpus?.[0] || null;
+  const disk = t.disks?.[0] || null;
+  const net = t.network || {};
+  const h = s.health || { score: 100, grade: 'Good', subScores: {}, alerts: [] };
 
   switch (widgetId) {
-    case 'display-unlocker':
-      if (rowSpan === 1) {
-        return `
-          <div class="tile-hdr"><span class="tile-title">Xeneon Hardware &amp; Hidden OSD Unlocker</span><span class="tile-meta">HID 1b1c:1d0d · ${s.hardware?.angle?.degrees ?? 0}°</span></div>
-          <div class="tile-body" style="justify-content:center;">
-            <div class="ctrl-grid-3">
-              <div class="slider-row"><span>Backlight</span><input type="range" min="0" max="100" value="${hw.backlight ?? 80}" data-hw="backlight"><span class="val">${hw.backlight ?? 80}</span></div>
-              <div class="slider-row"><span>HID Bright</span><input type="range" min="0" max="100" value="${hw.brightness ?? 50}" data-hw="brightness"><span class="val">${hw.brightness ?? 50}</span></div>
-              <div class="slider-row"><span>Kelvin K</span><input type="range" min="2500" max="9500" step="100" value="${hw.estimatedKelvin ?? 6500}" data-kelvin="1"><span class="val">${hw.estimatedKelvin ?? 6500}</span></div>
-              <div class="slider-row"><span>Contrast</span><input type="range" min="0" max="100" value="${hw.contrast ?? 50}" data-hw="contrast"><span class="val">${hw.contrast ?? 50}</span></div>
-              <div class="slider-row"><span>Low Blue</span><input type="range" min="0" max="10" value="${mo['low-blue-light'] ?? 0}" data-hw="low-blue-light"><span class="val">${mo['low-blue-light'] ?? 0}</span></div>
-              <div class="slider-row"><span>Sharp (0-4)</span><input type="range" min="0" max="4" value="${hw.sharpness ?? 2}" data-hw="sharpness"><span class="val">${hw.sharpness ?? 2}</span></div>
-            </div>
-            <div class="ctrl-grid-3">
-              <select class="select-sm" data-hw-sel="effect">${['standard','game','movie','photo','vivid'].map((o) => `<option ${mo.effect === o ? 'selected' : ''}>${o}</option>`).join('')}</select>
-              <button class="btn ${mo.overdrive === 'on' ? 'active' : ''}" data-hw-toggle="overdrive" data-cur="${mo.overdrive}">OD: ${(mo.overdrive || 'off').toUpperCase()}</button>
-              <button class="btn ${mo.dcr === 'on' ? 'active' : ''}" data-hw-toggle="dcr" data-cur="${mo.dcr}">DCR: ${(mo.dcr || 'off').toUpperCase()}</button>
-            </div>
-          </div>`;
-      }
-      return `
-        <div class="tile-hdr"><span class="tile-title">Xeneon Hardware &amp; Hidden OSD Unlocker</span><span class="tile-meta">HID 1b1c:1d0d · VCP · ${s.hardware?.angle?.degrees ?? 0}°</span></div>
-        <div class="tile-body">
-          <div class="ctrl-grid">
-            <div class="slider-row"><span>Backlight</span><input type="range" min="0" max="100" value="${hw.backlight ?? 80}" data-hw="backlight"><span class="val">${hw.backlight ?? 80}</span></div>
-            <div class="slider-row"><span>HID Bright</span><input type="range" min="0" max="100" value="${hw.brightness ?? 50}" data-hw="brightness"><span class="val">${hw.brightness ?? 50}</span></div>
-            <div class="slider-row"><span>Contrast</span><input type="range" min="0" max="100" value="${hw.contrast ?? 50}" data-hw="contrast"><span class="val">${hw.contrast ?? 50}</span></div>
-            <div class="slider-row"><span>Kelvin K</span><input type="range" min="2500" max="9500" step="100" value="${hw.estimatedKelvin ?? 6500}" data-kelvin="1"><span class="val">${hw.estimatedKelvin ?? 6500}</span></div>
-            <div class="slider-row"><span>Low Blue</span><input type="range" min="0" max="10" value="${mo['low-blue-light'] ?? 0}" data-hw="low-blue-light"><span class="val">${mo['low-blue-light'] ?? 0}</span></div>
-            <div class="slider-row"><span>Sharp (0-4)</span><input type="range" min="0" max="4" value="${hw.sharpness ?? 2}" data-hw="sharpness"><span class="val">${hw.sharpness ?? 2}</span></div>
-          </div>
-          <div class="ctrl-grid-3">
-            <select class="select-sm" data-hw-sel="effect" title="OSD Picture Effect">
-              ${['standard','game','movie','photo','vivid'].map((o) => `<option ${mo.effect === o ? 'selected' : ''}>${o}</option>`).join('')}
-            </select>
-            <button class="btn ${mo.overdrive === 'on' ? 'active' : ''}" data-hw-toggle="overdrive" data-cur="${mo.overdrive}">OD: ${(mo.overdrive || 'off').toUpperCase()}</button>
-            <button class="btn ${mo.dcr === 'on' ? 'active' : ''}" data-hw-toggle="dcr" data-cur="${mo.dcr}">DCR: ${(mo.dcr || 'off').toUpperCase()}</button>
-          </div>
-          <div class="osd-pad">
-            <button class="btn" data-osd="open">Menu</button>
-            <button class="btn" data-osd-key="left">◀</button>
-            <button class="btn" data-osd-key="right">▶</button>
-            <button class="btn" data-osd-key="select">OK</button>
-          </div>
-        </div>`;
+    case 'display-unlocker': // legacy id from older saved layouts
+    case 'display-controls':
+      return displayControls(s, rowSpan === 1);
 
-    case 'cpu-matrix':
+    case 'cpu-matrix': {
+      const cores = (t.cpu?.perCore || []).slice(0, 16);
       return `
-        <div class="tile-hdr"><span class="tile-title">CPU &amp; Per-Core Thermals</span><span class="tile-meta">${t.cpu?.freqGhz ?? 0} GHz · ${Math.round(t.cpu?.tempC ?? 0)}°C</span></div>
+        ${tileHdr('CPU & Memory', `${num(t.cpu?.freqGhz, 1)} GHz · ${t.cpu?.tempC == null ? 'temp —' : `${Math.round(t.cpu.tempC)}°C`}`)}
         <div class="tile-body">
-          <div class="kv-row"><span class="big-num">${Math.round(t.cpu?.loadPct ?? 0)}%</span><span class="sub-num">${t.cpu?.cores ?? 0} Cores · RAM ${Math.round(t.memory?.usedPct ?? 0)}%</span></div>
+          <div class="kv-row"><span class="big-num">${Math.round(t.cpu?.loadPct ?? 0)}%</span><span class="sub-num">${t.cpu?.cores ?? 0} threads · RAM ${Math.round(t.memory?.usedPct ?? 0)}%</span></div>
           <canvas class="spark-canvas" data-spark="cpu"></canvas>
-          <div class="core-bars">${(t.cpu?.perCore || [10,20,30,15]).slice(0, 12).map((c) => `<div class="core-bar"><i style="height:${Math.min(100, c)}%"></i></div>`).join('')}</div>
+          ${cores.length ? `<div class="core-bars">${cores.map((c) => `<div class="core-bar" title="${Math.round(c)}%"><i style="height:${Math.min(100, Math.max(0, c))}%"></i></div>`).join('')}</div>` : ''}
         </div>`;
+    }
 
     case 'gpu-radar':
+      if (!gpu) {
+        return `${tileHdr('GPU')}<div class="tile-body">${emptyState('No GPU sensor found. NVIDIA cards work out of the box; for AMD/Intel, run <b>LibreHardwareMonitor</b> in the background.')}</div>`;
+      }
       return `
-        <div class="tile-hdr"><span class="tile-title">GPU &amp; VRAM Telemetry</span><span class="tile-meta">${Math.round(gpu.powerW)} W · ${Math.round(gpu.tempC)}°C</span></div>
+        ${tileHdr('GPU', `${gpu.powerW == null ? '' : `${Math.round(gpu.powerW)} W · `}${gpu.tempC == null ? 'temp —' : `${Math.round(gpu.tempC)}°C`}`)}
         <div class="tile-body">
-          <div class="kv-row"><span class="big-num">${Math.round(gpu.loadPct)}%</span><span class="sub-num">VRAM ${(gpu.vramUsedMb / 1024).toFixed(1)}/${(gpu.vramTotalMb / 1024).toFixed(0)} GB</span></div>
+          <div class="kv-row"><span class="big-num">${Math.round(gpu.loadPct ?? 0)}%</span><span class="sub-num">${gpu.vramTotalMb ? `VRAM ${(gpu.vramUsedMb / 1024).toFixed(1)}/${(gpu.vramTotalMb / 1024).toFixed(0)} GB` : ''}</span></div>
           <canvas class="spark-canvas" data-spark="gpu"></canvas>
-          <div class="kv-row"><span class="sub-num">${gpu.name}</span><span class="tile-meta">Fan ${gpu.fanPct}%</span></div>
+          <div class="kv-row"><span class="sub-num">${esc(gpu.name)}</span><span class="tile-meta">${gpu.fanPct == null ? '' : `Fan ${gpu.fanPct}%`}</span></div>
         </div>`;
 
     case 'health-score':
       return `
-        <div class="tile-hdr"><span class="tile-title">PC Health Score &amp; Alert Triage</span><span class="tile-meta">${h.alerts?.length || 0} Active</span></div>
+        ${tileHdr('PC Health', `${h.alerts?.length || 0} alert${h.alerts?.length === 1 ? '' : 's'}`)}
         <div class="tile-body">
           <div style="display:flex;align-items:center;gap:14px;">
             <canvas id="healthGauge" width="96" height="96" style="width:96px;height:96px;flex-shrink:0;"></canvas>
             <div style="flex:1;display:grid;gap:5px;font-size:12px;">
-              <div class="kv-row"><span>Thermal</span><strong style="color:var(--accent)">${h.subScores?.thermal ?? 100}</strong></div>
-              <div class="kv-row"><span>Storage SMART</span><strong>${h.subScores?.storage ?? 100}</strong></div>
+              <div class="kv-row"><span>Temperatures</span><strong style="color:var(--accent)">${h.subScores?.thermal ?? 100}</strong></div>
+              <div class="kv-row"><span>Storage</span><strong>${h.subScores?.storage ?? 100}</strong></div>
               <div class="kv-row"><span>Memory</span><strong>${h.subScores?.memory ?? 100}</strong></div>
               <div class="kv-row"><span>Network</span><strong>${h.subScores?.network ?? 100}</strong></div>
             </div>
           </div>
-          <div class="sub-num" style="margin-top:auto;">${h.alerts?.[0] ? `⚠ ${h.alerts[0].label}: ${h.alerts[0].value}` : '✓ All sensors nominal'}</div>
-          <button class="btn primary touch" data-action="export-report">Export Standalone HTML Health Report</button>
+          <div class="sub-num" style="margin-top:auto;">${h.alerts?.[0] ? `⚠ ${esc(h.alerts[0].label)}: ${esc(h.alerts[0].value)}` : '✓ Everything looks good'}</div>
+          ${rowSpan > 1 ? '<button class="btn primary touch" data-action="export-report">Save health report</button>' : ''}
         </div>`;
 
     case 'smart-storage':
+      if (!disk) return `${tileHdr('Storage')}<div class="tile-body">${emptyState('No drive data yet.')}</div>`;
       return `
-        <div class="tile-hdr"><span class="tile-title">SMART Storage &amp; I/O</span><span class="tile-meta">${disk.healthStatus}</span></div>
+        ${tileHdr('Storage', esc(disk.healthStatus || ''))}
         <div class="tile-body">
-          <div class="kv-row"><strong style="font-size:13px;">${disk.model}</strong><span class="tile-meta">${disk.tempC ?? '--'}°C</span></div>
-          <div class="kv-row"><span class="sub-num">Free ${disk.freePct}% · Wear ${disk.wearPct}%</span><span class="sub-num">R ${disk.readMBps} / W ${disk.writeMBps} MB/s</span></div>
-          <div style="height:8px;background:rgba(148,163,184,0.18);border-radius:99px;overflow:hidden;"><div style="width:${100 - (disk.freePct ?? 50)}%;height:100%;background:linear-gradient(90deg,var(--accent-2),var(--accent));"></div></div>
+          <div class="kv-row"><strong style="font-size:13px;">${esc(disk.model || disk.name || 'Drive')}</strong><span class="tile-meta">${disk.tempC == null ? '' : `${disk.tempC}°C`}</span></div>
+          <div class="kv-row"><span class="sub-num">${num(disk.freePct)}% free${disk.sizeGb ? ` of ${Math.round(disk.sizeGb)} GB` : ''}${disk.wearPct == null ? '' : ` · wear ${disk.wearPct}%`}</span><span class="sub-num">${disk.readMBps == null ? '' : `R ${disk.readMBps} / W ${disk.writeMBps} MB/s`}</span></div>
+          <div class="bar"><i style="width:${100 - (Number(disk.freePct) || 0)}%"></i></div>
+          ${(t.disks || []).slice(1, rowSpan > 1 ? 4 : 1).map((d) => `<div class="kv-row"><span class="sub-num">${esc(d.model || d.name)}</span><span class="sub-num">${num(d.freePct)}% free</span></div>`).join('')}
         </div>`;
 
     case 'network-quality':
       return `
-        <div class="tile-hdr"><span class="tile-title">Network &amp; Latency Quality</span><span class="tile-meta">Loss ${net.lossPct}%</span></div>
+        ${tileHdr('Network', net.lossPct == null ? '' : `Loss ${num(net.lossPct)}%`)}
         <div class="tile-body">
-          <div class="kv-row"><span class="big-num">${net.cloudflareMs}ms</span><span class="sub-num">GW ${net.gatewayMs}ms · Jitter ${net.jitterMs}ms</span></div>
+          <div class="kv-row"><span class="big-num">${net.pingMs == null ? '—' : `${Math.round(net.pingMs)} ms`}</span><span class="sub-num">Jitter ${net.jitterMs == null ? '—' : `${num(net.jitterMs, 1)} ms`}</span></div>
           <canvas class="spark-canvas" data-spark="net"></canvas>
-          <div class="kv-row"><span class="sub-num">RX ${(net.rxKbps / 1000).toFixed(2)} Mb/s</span><span class="sub-num">TX ${(net.txKbps / 1000).toFixed(2)} Mb/s</span></div>
+          <div class="kv-row"><span class="sub-num">↓ ${((net.rxKbps || 0) / 1000).toFixed(2)} Mb/s</span><span class="sub-num">↑ ${((net.txKbps || 0) / 1000).toFixed(2)} Mb/s</span></div>
         </div>`;
 
-    case 'process-watchdog':
+    case 'process-watchdog': {
+      const procs = (t.processes || []).slice(0, rowSpan > 1 ? 8 : 4);
       return `
-        <div class="tile-hdr"><span class="tile-title">Process Watchdog</span><span class="tile-meta">Top ${(t.processes || []).length}</span></div>
+        ${tileHdr('Top Processes')}
         <div class="tile-body" style="overflow-y:auto;">
-          <table class="mini-table">
-            <thead><tr><th>Process</th><th style="text-align:right">CPU%</th><th style="text-align:right">RAM</th><th></th></tr></thead>
-            <tbody>${(t.processes || []).slice(0, 4).map((p) => `<tr><td>${p.name}</td><td class="num">${p.cpuPct ?? '-'}</td><td class="num">${Math.round(p.ramMb || 0)}M</td><td style="text-align:right"><button class="btn danger" style="min-height:22px;padding:1px 6px;font-size:10px;" data-proc-end="${p.pid}" data-proc-name="${p.name}">End</button></td></tr>`).join('')}</tbody>
-          </table>
+          ${procs.length ? `<table class="mini-table">
+            <thead><tr><th>Process</th><th style="text-align:right">CPU</th><th style="text-align:right">RAM</th><th></th></tr></thead>
+            <tbody>${procs.map((p) => `<tr><td>${esc(p.name)}</td><td class="num">${p.cpuPct == null ? '—' : `${num(p.cpuPct, 1)}%`}</td><td class="num">${Math.round(p.ramMb || 0)} MB</td><td style="text-align:right"><button class="btn danger btn-xs" data-proc-end="${Number(p.pid)}" data-proc-name="${esc(p.name)}">End</button></td></tr>`).join('')}</tbody>
+          </table>` : emptyState('Process list unavailable.')}
         </div>`;
+    }
 
     case 'sonora-mixer': {
-      const aud = s.audio || { default: { name: 'Audio', volume: 70, muted: false }, sessions: [] };
+      const aud = s.audio || { default: { name: 'Speakers', volume: 70, muted: false }, sessions: [] };
       return `
-        <div class="tile-hdr"><span class="tile-title">Sonora-Safe Audio Mixer</span><span class="tile-meta">PASSIVE · NO ROUTE HIJACK</span></div>
+        ${tileHdr('Audio Mixer', esc(aud.default?.name || ''))}
         <div class="tile-body">
-          <div class="kv-row"><strong style="font-size:12px;">${aud.default?.name || 'Speakers'}</strong><button class="btn ${aud.micMuted ? 'danger' : ''}" data-audio-mic="1">${aud.micMuted ? 'Mic Muted' : 'Mute Mic'}</button></div>
+          <div class="kv-row">
+            <button class="btn ${aud.default?.muted ? 'danger' : ''}" data-audio-mute="1">${aud.default?.muted ? 'Unmute' : 'Mute'}</button>
+            <button class="btn ${aud.micMuted ? 'danger' : ''}" data-audio-mic="1">${aud.micMuted ? 'Mic muted' : 'Mute mic'}</button>
+          </div>
           <div class="slider-row"><span>Master</span><input type="range" min="0" max="100" value="${aud.default?.volume ?? 70}" data-audio-master="1"><span class="val">${aud.default?.volume ?? 70}%</span></div>
-          ${(aud.sessions || []).slice(0, 3).map((ses) => `<div class="slider-row"><span>${ses.name.slice(0, 10)}</span><input type="range" min="0" max="100" value="${ses.volume}" data-audio-session="${ses.id}"><span class="val">${ses.volume}%</span></div>`).join('')}
-          <button class="btn primary" data-action="dock-sonora">Snap Sonora Beside Cockpit (1280×720)</button>
+          ${(aud.sessions || []).slice(0, rowSpan > 1 ? 4 : 1).map((ses) => `<div class="slider-row"><span title="${esc(ses.name)}">${esc(String(ses.name).slice(0, 12))}</span><input type="range" min="0" max="100" value="${ses.volume}" data-audio-session="${esc(ses.id)}"><span class="val">${ses.volume}%</span></div>`).join('')}
+          ${rowSpan > 1 ? '<button class="btn" data-action="dock-sonora">Put Sonora beside the dashboard</button>' : ''}
+        </div>`;
+    }
+
+    case 'now-playing': {
+      const m = t.media;
+      if (!m) return `${tileHdr('Now Playing')}<div class="tile-body">${emptyState('Nothing playing. Spotify, browsers, and most media apps show up here automatically.')}</div>`;
+      const pct = m.durationSec > 0 ? Math.min(100, (m.positionSec / m.durationSec) * 100) : 0;
+      const app = String(m.app || '').split('!').pop().replace(/\.exe$/i, '').split('.').pop();
+      return `
+        ${tileHdr('Now Playing', esc(app))}
+        <div class="tile-body np">
+          <div class="np-row">
+            ${m.hasArtwork && state.artUrl ? `<img class="np-art" src="${state.artUrl}" alt="">` : '<div class="np-art np-art-empty">♫</div>'}
+            <div class="np-text">
+              <div class="np-title">${esc(m.title)}</div>
+              <div class="sub-num">${esc(m.artist)}${m.album ? ` · ${esc(m.album)}` : ''}</div>
+              ${m.durationSec > 0 ? `<div class="bar"><i style="width:${pct}%"></i></div><div class="kv-row sub-num"><span>${fmtTime(m.positionSec)}</span><span>${fmtTime(m.durationSec)}</span></div>` : ''}
+            </div>
+          </div>
+          <div class="np-controls">
+            <button class="btn" data-media="prev" title="Previous">⏮</button>
+            <button class="btn primary" data-media="toggle" title="Play/Pause">${m.playing ? '⏸' : '▶'}</button>
+            <button class="btn" data-media="next" title="Next">⏭</button>
+          </div>
         </div>`;
     }
 
     case 'audio-viz':
       return `
-        <div class="tile-hdr"><span class="tile-title">Passive Stereo Visualizer</span><button class="btn" style="min-height:24px;padding:2px 8px;font-size:10px;" data-action="cycle-viz">${state.vizMode.toUpperCase()}</button></div>
+        ${tileHdr('Ambient Visualizer', `<button class="btn btn-xs" data-action="cycle-viz">${state.vizMode}</button>`)}
         <div class="tile-body">
           <canvas class="viz-canvas" id="passiveVizCanvas"></canvas>
-          <div class="kv-row">
-            <span class="sub-num" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${t.media?.title || 'No Media'}</span>
-            <div style="display:flex;gap:4px;flex-shrink:0;">
-              <button class="btn" style="min-height:26px;padding:2px 8px;" data-media="prev" title="Previous">⏮</button>
-              <button class="btn primary" style="min-height:26px;padding:2px 8px;" data-media="toggle" title="Play/Pause">⏯</button>
-              <button class="btn" style="min-height:26px;padding:2px 8px;" data-media="next" title="Next">⏭</button>
-            </div>
-          </div>
+          <div class="sub-num">Decorative animation. For a real visualizer, dock Sonora beside the dashboard.</div>
         </div>`;
 
     case 'macro-deck': {
-      const tiles = s.macros?.[0]?.tiles || [];
+      const pages = s.macros || [];
+      if (state.deckPage >= pages.length) state.deckPage = 0;
+      const page = pages[state.deckPage];
+      const tiles = page?.tiles || [];
       return `
-        <div class="tile-hdr"><span class="tile-title">Virtual Stream Deck</span><span class="tile-meta">${tiles.length} Keys</span></div>
+        ${tileHdr('Deck', pages.length > 1 ? pages.map((p, i) => `<button class="btn btn-xs ${i === state.deckPage ? 'active' : ''}" data-deck-page="${i}">${esc(p.name)}</button>`).join(' ') : `${tiles.length} keys`)}
         <div class="tile-body">
-          <div class="deck-grid">${tiles.map((k, idx) => `<button class="deck-key" style="border-color:${k.color}66;box-shadow:inset 0 0 22px ${k.color}20" data-macro-idx="${idx}"><span class="d-ico">${k.icon}</span><span>${k.label}</span></button>`).join('')}</div>
+          ${tiles.length ? `<div class="deck-grid">${tiles.map((k, idx) => `<button class="deck-key" style="border-color:${esc(k.color)}66;box-shadow:inset 0 0 22px ${esc(k.color)}20" data-macro-idx="${idx}" title="${esc(k.label)}"><span class="d-ico">${esc(k.icon)}</span><span>${esc(k.label)}</span></button>`).join('')}</div>`
+            : emptyState('No keys yet. Add some in Control Center → Deck.')}
         </div>`;
     }
 
     case 'obs-controller': {
-      const obs = s.obs || { streaming: false, recording: false, currentScene: 'Main Studio', scenes: [] };
+      const obs = s.obs || { status: 'disabled' };
+      if (obs.status !== 'connected') {
+        const msg = obs.status === 'disabled' || !obs.enabled
+          ? 'Turn on OBS in Control Center → Settings (OBS → Tools → WebSocket Server Settings).'
+          : obs.status === 'connecting' ? 'Connecting to OBS…' : `Can't reach OBS${obs.error ? `: ${esc(obs.error)}` : ''}`;
+        return `${tileHdr('OBS Studio', esc(obs.status))}<div class="tile-body">${emptyState(msg)}${obs.enabled ? '<button class="btn" data-obs="connect">Retry</button>' : ''}</div>`;
+      }
       return `
-        <div class="tile-hdr"><span class="tile-title">OBS Studio</span><span class="tile-meta">${obs.currentScene}</span></div>
+        ${tileHdr('OBS Studio', esc(obs.currentScene || ''))}
         <div class="tile-body">
-          <div class="ctrl-grid">
-            <button class="btn ${obs.streaming ? 'danger active' : ''}" data-obs="toggle-stream">${obs.streaming ? '■ Stop Stream' : '● Go Live'}</button>
-            <button class="btn ${obs.recording ? 'danger active' : ''}" data-obs="toggle-record">${obs.recording ? '■ Stop Rec' : '● Record'}</button>
+          <div class="ctrl-grid-3">
+            <button class="btn ${obs.streaming ? 'danger active' : ''}" data-obs="toggle-stream">${obs.streaming ? `■ End stream ${esc(obs.streamTimecode || '')}` : '● Go live'}</button>
+            <button class="btn ${obs.recording ? 'danger active' : ''}" data-obs="toggle-record">${obs.recording ? `■ Stop ${esc(obs.recordTimecode || '')}` : '● Record'}</button>
+            <button class="btn" data-obs="save-replay">Save replay</button>
           </div>
-          <div class="ctrl-grid">${(obs.scenes || []).slice(0, 2).map((sc) => `<button class="btn ${obs.currentScene === sc ? 'active' : ''}" data-obs-scene="${sc}">${sc}</button>`).join('')}</div>
+          <div class="ctrl-grid">${(obs.scenes || []).slice(0, rowSpan > 1 ? 8 : 2).map((sc) => `<button class="btn ${obs.currentScene === sc ? 'active' : ''}" data-obs-scene="${esc(sc)}">${esc(sc)}</button>`).join('')}</div>
         </div>`;
     }
 
     case 'smart-home': {
-      const ents = s.uiState?.smartHomeEntities || [];
+      const sh = s.smartHome || {};
+      if (!sh.configured) return `${tileHdr('Home Assistant')}<div class="tile-body">${emptyState('Connect Home Assistant in Control Center → Settings to control lights, plugs, and scenes.')}</div>`;
+      const ents = sh.entities || [];
+      const readOnly = new Set(['sensor', 'binary_sensor', 'weather', 'sun', 'person', 'device_tracker']);
       return `
-        <div class="tile-hdr"><span class="tile-title">Smart Desk / Home Assistant</span><span class="tile-meta">${ents.filter((e) => e.state === 'on').length} On</span></div>
+        ${tileHdr('Home Assistant', sh.error ? 'Offline' : `${ents.filter((e) => e.state === 'on').length} on`)}
         <div class="tile-body">
-          <div class="ctrl-grid">${ents.map((e) => `<button class="btn touch ${e.state === 'on' ? 'active' : ''}" data-ha-id="${e.id}">${e.name}: ${e.state.toUpperCase()}</button>`).join('')}</div>
+          ${ents.length ? `<div class="ctrl-grid">${ents.map((e) => readOnly.has(e.kind)
+            ? `<div class="chip"><span>${esc(e.name)}</span><strong>${esc(e.state)}${e.unit ? ` ${esc(e.unit)}` : ''}</strong></div>`
+            : `<button class="btn touch ${e.state === 'on' || e.state === 'open' || e.state === 'playing' ? 'active' : ''}" data-ha-id="${esc(e.id)}" ${e.state === 'unavailable' ? 'disabled' : ''}>${esc(e.name)} · ${esc(e.state)}</button>`).join('')}</div>`
+            : emptyState('Add entity IDs (e.g. light.desk) in Settings.')}
         </div>`;
     }
 
     case 'world-weather': {
-      const w = s.uiState?.weatherCache || { tempF: 52, humidityPct: 68, windMph: 7, city: 'Seattle' };
-      const zones = s.uiState?.integrations?.worldClocks || ['America/Los_Angeles', 'America/New_York', 'Europe/London', 'Asia/Tokyo'];
+      const w = s.uiState?.weatherCache;
+      const city = s.uiState?.integrations?.weatherCity || '';
+      const zones = s.uiState?.integrations?.worldClocks || [];
+      const clocks = zones.slice(0, 4).map((z) => {
+        let time = '—';
+        try { time = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', timeZone: z }).format(new Date()); } catch {}
+        return `<div class="chip"><span>${esc(z.split('/').pop().replaceAll('_', ' '))}</span><strong class="mono">${time}</strong></div>`;
+      }).join('');
       return `
-        <div class="tile-hdr"><span class="tile-title">World Clocks &amp; Weather</span><span class="tile-meta">${w.city}</span></div>
+        ${tileHdr('Weather', esc(city))}
         <div class="tile-body">
-          <div class="kv-row"><span class="big-num">${w.tempF}°F</span><span class="sub-num">RH ${w.humidityPct}% · Wind ${w.windMph} mph</span></div>
-          <div class="ctrl-grid">${zones.slice(0, 4).map((z) => {
-            const label = z.split('/').pop().replaceAll('_', ' ');
-            const time = new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', timeZone: z }).format(new Date());
-            return `<div class="kv-row" style="padding:6px 8px;background:rgba(148,163,184,0.08);border-radius:8px;"><span>${label}</span><strong style="font-family:var(--font-mono)">${time}</strong></div>`;
-          }).join('')}</div>
+          ${w ? `<div class="kv-row"><span class="big-num">${w.temp}${esc(w.tempUnit)}</span><span class="sub-num">${esc(w.condition)} · feels ${w.feelsLike}° · ${w.wind} ${esc(w.windUnit)}</span></div>
+            ${rowSpan > 1 && w.daily?.length ? `<div class="ctrl-grid-3">${w.daily.slice(0, 3).map((d) => `<div class="chip col"><span>${new Date(`${d.date}T12:00`).toLocaleDateString([], { weekday: 'short' })}</span><strong>${d.hi}° / ${d.lo}°</strong><span class="sub-num">${esc(d.label)}${d.rainPct != null ? ` · ${d.rainPct}%` : ''}</span></div>`).join('')}</div>` : ''}`
+            : emptyState(s.integrationStatus?.weather?.error ? `Weather unavailable: ${esc(s.integrationStatus.weather.error)}` : city ? `Loading weather for ${esc(city)}…` : 'Set your city in Control Center → Settings.')}
+          ${clocks ? `<div class="ctrl-grid">${clocks}</div>` : ''}
+        </div>`;
+    }
+
+    case 'big-clock': {
+      const now = new Date();
+      return `
+        <div class="tile-body clock-tile">
+          <div class="clock-big mono" data-clock-big>${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+          <div class="sub-num" data-clock-date>${now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}</div>
+          ${t.uptimeSec ? `<div class="sub-num">PC uptime ${Math.floor(t.uptimeSec / 86400)}d ${Math.floor((t.uptimeSec % 86400) / 3600)}h</div>` : ''}
         </div>`;
     }
 
     case 'ics-calendar': {
       const evs = s.uiState?.calendarCache || [];
+      const hasUrl = Boolean(s.uiState?.integrations?.icsUrl);
+      const when = (e) => (e.startsInMinutes <= 0 ? 'now' : e.startsInMinutes < 60 ? `in ${e.startsInMinutes} min` : new Date(e.start).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }));
       return `
-        <div class="tile-hdr"><span class="tile-title">ICS Calendar Agenda</span><span class="tile-meta">${evs.length} Upcoming</span></div>
-        <div class="tile-body">
-          ${evs.slice(0, 4).map((e) => `<div style="padding:8px 10px;border-radius:10px;background:rgba(148,163,184,0.08);border-left:3px solid var(--accent);"><div style="font-weight:700;font-size:12px;">${e.summary}</div><div class="sub-num">in ${e.startsInMinutes}m · ${e.location || 'Desk'}</div></div>`).join('')}
+        ${tileHdr('Calendar', hasUrl ? `${evs.length} upcoming` : '')}
+        <div class="tile-body" style="overflow-y:auto;">
+          ${!hasUrl ? emptyState('Paste a calendar ICS link (Google, Outlook, iCloud) in Control Center → Settings.')
+            : evs.length ? evs.slice(0, rowSpan > 1 ? 4 : 2).map((e) => `<div class="event ${e.startsInMinutes <= 10 ? 'soon' : ''}"><div class="event-title">${esc(e.summary)}</div><div class="sub-num">${when(e)}${e.location ? ` · ${esc(e.location)}` : ''}</div></div>`).join('')
+            : emptyState('Nothing coming up.')}
         </div>`;
     }
 
@@ -303,30 +385,31 @@ function widgetHtml(widgetId, rowSpan = 2) {
       const mm = String(Math.floor(state.timerSec / 60)).padStart(2, '0');
       const ss = String(state.timerSec % 60).padStart(2, '0');
       return `
-        <div class="tile-hdr"><span class="tile-title">Focus Timer &amp; Scratchpad</span><span class="tile-meta">${state.timerRunning ? 'RUNNING' : 'PAUSED'}</span></div>
+        ${tileHdr('Focus Timer', state.timerRunning ? 'Running' : 'Paused')}
         <div class="tile-body">
           <div class="kv-row">
-            <span class="big-num">${mm}:${ss}</span>
+            <span class="big-num mono" data-timer-display>${mm}:${ss}</span>
             <div style="display:flex;gap:6px;">
               <button class="btn primary" data-timer="toggle">${state.timerRunning ? 'Pause' : 'Start'}</button>
               <button class="btn" data-timer="reset">Reset</button>
             </div>
           </div>
-          <textarea class="input-sm" id="scratchpad" style="flex:1;resize:none;">${s.uiState?.notes || ''}</textarea>
+          <div style="display:flex;gap:6px;">${[15, 25, 50].map((m) => `<button class="btn btn-xs ${state.timerPreset === m * 60 ? 'active' : ''}" data-timer-preset="${m}">${m} min</button>`).join('')}</div>
+          ${rowSpan > 1 ? `<textarea class="input-sm" id="scratchpad" placeholder="Notes…" style="flex:1;resize:none;">${esc(s.uiState?.notes || '')}</textarea>` : ''}
         </div>`;
     }
 
     case 'custom-slot': {
       const cw = s.customWidgets?.[0];
       return `
-        <div class="tile-hdr"><span class="tile-title">Custom / .icuewidget SDK</span><span class="tile-meta">${cw ? cw.name : 'Empty'}</span></div>
+        ${tileHdr('Custom Widget', cw ? esc(cw.name) : '')}
         <div class="tile-body">
-          ${cw ? `<iframe src="/widgets/custom/${cw.id}/index.html" sandbox="allow-scripts" style="width:100%;height:100%;border:0;border-radius:10px;"></iframe>` : '<div class="sub-num">Add widgets in Control Center</div>'}
+          ${cw ? `<iframe src="/widgets/custom/${encodeURIComponent(cw.id)}/index.html" sandbox="allow-scripts" style="width:100%;height:100%;border:0;border-radius:10px;"></iframe>` : emptyState('Import an HTML or .icuewidget file in Control Center → Widgets.')}
         </div>`;
     }
 
     default:
-      return `<div class="tile-hdr"><span class="tile-title">${widgetId}</span></div>`;
+      return tileHdr(esc(widgetId));
   }
 }
 
@@ -336,7 +419,7 @@ function renderGrid() {
   const page = state.pages.find((p) => p.id === state.activePage) || state.pages[0];
   grid.innerHTML = page.tiles.map((tile, idx) => `
     <section class="tile ${state.editMode ? 'editing' : ''}" data-tile-idx="${idx}" style="grid-column: span ${Math.min(12, Math.max(2, tile.col))}; grid-row: span ${Math.min(3, Math.max(1, tile.row))};">
-      ${state.editMode ? `<div class="edit-bar"><button data-resize-w="-1" data-idx="${idx}">-W</button><button data-resize-w="1" data-idx="${idx}">+W</button><button data-swap-next="${idx}">⇄</button></div>` : ''}
+      ${state.editMode ? `<div class="edit-bar"><button data-resize-w="-1" data-idx="${idx}">−</button><button data-resize-w="1" data-idx="${idx}">+</button><button data-swap-next="${idx}">⇄</button></div>` : ''}
       ${widgetHtml(tile.widget, tile.row)}
     </section>
   `).join('');
@@ -345,142 +428,145 @@ function renderGrid() {
   drawLiveVisuals();
 }
 
+// Re-render tiles on live data, but never while the user is dragging a slider or typing.
+let interacting = false;
+document.addEventListener('pointerdown', (e) => { if (e.target.closest?.('input,select,textarea')) interacting = true; });
+document.addEventListener('pointerup', () => { setTimeout(() => { interacting = false; }, 300); });
+function renderGridIfIdle() {
+  const ae = document.activeElement;
+  if (interacting || state.editMode || (ae && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName) && ae.closest('#stripGrid'))) {
+    drawLiveVisuals();
+    return;
+  }
+  renderGrid();
+}
+
+async function refreshArtwork() {
+  const m = state.snapshot?.telemetry?.media;
+  const key = m?.hasArtwork ? `${m.title}|${m.artist}` : '';
+  if (key === state.artKey) return;
+  state.artKey = key;
+  if (state.artUrl) URL.revokeObjectURL(state.artUrl);
+  state.artUrl = '';
+  if (!key) return;
+  try {
+    const res = await fetch('/api/media/artwork');
+    if (res.status === 200) {
+      state.artUrl = URL.createObjectURL(await res.blob());
+      renderGridIfIdle();
+    }
+  } catch {}
+}
+
 function drawLiveVisuals() {
   const hist = state.history || [];
-  drawSparkline(document.querySelector('[data-spark="cpu"]'), hist.map((h) => h.cpuLoadPct), { color: '#38bdf8', max: 100 });
-  drawSparkline(document.querySelector('[data-spark="gpu"]'), hist.map((h) => h.gpuLoadPct), { color: '#f59e0b', max: 100 });
-  drawSparkline(document.querySelector('[data-spark="net"]'), hist.map((h) => h.cloudflareMs), { color: '#10b981', max: 40 });
+  drawSparkline(document.querySelector('[data-spark="cpu"]'), hist.map((h) => h.cpuLoadPct ?? 0), { color: '#38bdf8', max: 100 });
+  drawSparkline(document.querySelector('[data-spark="gpu"]'), hist.map((h) => h.gpuLoadPct ?? 0), { color: '#f59e0b', max: 100 });
+  const pings = hist.map((h) => h.pingMs ?? 0);
+  drawSparkline(document.querySelector('[data-spark="net"]'), pings, { color: '#10b981', max: Math.max(40, ...pings) });
   const hScore = state.snapshot?.health?.score ?? 100;
   drawRadialGauge(document.getElementById('healthGauge'), hScore, hScore >= 80 ? '#10b981' : hScore >= 55 ? '#f59e0b' : '#f43f5e');
 
-  // Broadcast telemetry to any sandboxed custom / .icuewidget iframes
+  // Share telemetry with sandboxed custom widgets
   document.querySelectorAll('iframe[src^="/widgets/custom/"]').forEach((fr) => {
     try { fr.contentWindow?.postMessage({ type: 'xeneon-telemetry', payload: state.snapshot?.telemetry }, '*'); } catch {}
   });
 }
 
+const LABELS = { backlight: 'Backlight', brightness: 'Brightness', contrast: 'Contrast', sharpness: 'Sharpness', 'low-blue-light': 'Blue-light filter', effect: 'Picture mode', overdrive: 'Overdrive', dcr: 'Dynamic contrast' };
+
 function bindTileHandlers() {
-  document.querySelectorAll('[data-hw]').forEach((inp) => {
+  const on = (sel, ev, fn) => document.querySelectorAll(sel).forEach((el) => { el[ev] = run(() => fn(el)); });
+
+  document.querySelectorAll('[data-hw], [data-kelvin]').forEach((inp) => {
     inp.oninput = () => { inp.nextElementSibling.textContent = inp.value; };
-    inp.onchange = async () => {
-      try {
-        await api('POST', '/api/hardware/settings', { [inp.dataset.hw]: Number(inp.value) });
-        toast(`Set ${inp.dataset.hw} = ${inp.value}`);
-      } catch (e) { toast(e.message); }
-    };
   });
-  document.querySelectorAll('[data-kelvin]').forEach((inp) => {
-    inp.oninput = () => { inp.nextElementSibling.textContent = inp.value; };
-    inp.onchange = async () => {
-      try {
-        await api('POST', '/api/hardware/kelvin', { kelvin: Number(inp.value) });
-        toast(`White balance → ${inp.value}K (auto User 0x0B)`);
-      } catch (e) { toast(e.message); }
-    };
+  on('[data-hw]', 'onchange', async (inp) => {
+    await api('POST', '/api/hardware/settings', { [inp.dataset.hw]: Number(inp.value) });
+    toast(`${LABELS[inp.dataset.hw] || inp.dataset.hw}: ${inp.value}`);
   });
-  document.querySelectorAll('[data-hw-sel]').forEach((sel) => {
-    sel.onchange = async () => {
-      await api('POST', '/api/hardware/settings', { [sel.dataset.hwSel]: sel.value });
-      toast(`OSD ${sel.dataset.hwSel} → ${sel.value}`);
-    };
+  on('[data-kelvin]', 'onchange', async (inp) => {
+    await api('POST', '/api/hardware/kelvin', { kelvin: Number(inp.value) });
+    toast(`White balance: ${inp.value}K`);
   });
-  document.querySelectorAll('[data-hw-toggle]').forEach((btn) => {
-    btn.onclick = async () => {
-      const next = btn.dataset.cur === 'on' ? 'off' : 'on';
-      await api('POST', '/api/hardware/settings', { [btn.dataset.hwToggle]: next });
-      btn.dataset.cur = next;
-      toast(`OSD ${btn.dataset.hwToggle} → ${next.toUpperCase()}`);
-      await refreshStatus();
-    };
+  on('[data-hw-sel]', 'onchange', async (sel) => {
+    await api('POST', '/api/hardware/settings', { [sel.dataset.hwSel]: sel.value });
+    toast(`${LABELS[sel.dataset.hwSel] || sel.dataset.hwSel}: ${sel.value}`);
   });
-  document.querySelectorAll('[data-osd]').forEach((btn) => {
-    btn.onclick = async () => { await api('POST', '/api/osd/action', { action: btn.dataset.osd }); toast(`OSD ${btn.dataset.osd}`); };
+  on('[data-hw-toggle]', 'onclick', async (btn) => {
+    const next = btn.dataset.cur === 'on' ? 'off' : 'on';
+    await api('POST', '/api/hardware/settings', { [btn.dataset.hwToggle]: next });
+    toast(`${LABELS[btn.dataset.hwToggle]}: ${next}`);
+    await refreshStatus();
   });
-  document.querySelectorAll('[data-osd-key]').forEach((btn) => {
-    btn.onclick = async () => {
-      try { await api('POST', '/api/osd/action', { action: 'key', key: btn.dataset.osdKey }); }
-      catch (e) { toast(e.message); }
-    };
+  on('[data-osd]', 'onclick', (btn) => api('POST', '/api/osd/action', { action: btn.dataset.osd }));
+  on('[data-osd-key]', 'onclick', (btn) => api('POST', '/api/osd/action', { action: 'key', key: btn.dataset.osdKey }));
+  on('[data-deck-page]', 'onclick', (btn) => { state.deckPage = Number(btn.dataset.deckPage); renderGrid(); });
+  on('[data-macro-idx]', 'onclick', async (btn) => {
+    const tile = state.snapshot?.macros?.[state.deckPage]?.tiles?.[Number(btn.dataset.macroIdx)];
+    if (!tile) return;
+    if (tile.action?.type === 'health-report') return downloadHealthReport();
+    btn.classList.add('pressed');
+    setTimeout(() => btn.classList.remove('pressed'), 180);
+    await api('POST', '/api/macros/execute', { action: tile.action });
+    toast(tile.label);
+    if (['preset', 'kelvin', 'blank', 'ha-toggle', 'obs'].includes(tile.action?.type)) await refreshStatus();
   });
-  document.querySelectorAll('[data-macro-idx]').forEach((btn) => {
-    btn.onclick = async () => {
-      const tile = state.snapshot?.macros?.[0]?.tiles?.[Number(btn.dataset.macroIdx)];
-      if (!tile) return;
-      if (tile.action?.type === 'health-report') return downloadHealthReport();
-      await api('POST', '/api/macros/execute', { action: tile.action });
-      toast(`Executed: ${tile.label}`);
-      await refreshStatus();
-    };
+  on('[data-obs]', 'onclick', async (btn) => {
+    await api('POST', '/api/obs', { action: btn.dataset.obs });
+    if (btn.dataset.obs === 'save-replay') toast('Replay saved');
+    await refreshStatus();
   });
-  document.querySelectorAll('[data-obs]').forEach((btn) => {
-    btn.onclick = async () => { await api('POST', '/api/obs', { action: btn.dataset.obs }); await refreshStatus(); };
-  });
-  document.querySelectorAll('[data-obs-scene]').forEach((btn) => {
-    btn.onclick = async () => { await api('POST', '/api/obs', { action: 'scene', scene: btn.dataset.obsScene }); await refreshStatus(); };
-  });
-  document.querySelectorAll('[data-ha-id]').forEach((btn) => {
-    btn.onclick = async () => { await api('POST', '/api/integrations/smarthome', { id: btn.dataset.haId }); await refreshStatus(); };
-  });
-  document.querySelectorAll('[data-audio-master]').forEach((inp) => {
+  on('[data-obs-scene]', 'onclick', async (btn) => { await api('POST', '/api/obs', { action: 'scene', scene: btn.dataset.obsScene }); await refreshStatus(); });
+  on('[data-ha-id]', 'onclick', async (btn) => { btn.disabled = true; await api('POST', '/api/integrations/smarthome', { id: btn.dataset.haId }); await refreshStatus(); });
+  document.querySelectorAll('[data-audio-master], [data-audio-session]').forEach((inp) => {
     inp.oninput = () => { inp.nextElementSibling.textContent = `${inp.value}%`; };
-    inp.onchange = () => api('POST', '/api/audio', { action: 'master-volume', volume: Number(inp.value) });
   });
-  document.querySelectorAll('[data-audio-session]').forEach((inp) => {
-    inp.oninput = () => { inp.nextElementSibling.textContent = `${inp.value}%`; };
-    inp.onchange = () => api('POST', '/api/audio', { action: 'session', id: inp.dataset.audioSession, volume: Number(inp.value) });
+  on('[data-audio-master]', 'onchange', (inp) => api('POST', '/api/audio', { action: 'master-volume', volume: Number(inp.value) }));
+  on('[data-audio-session]', 'onchange', (inp) => api('POST', '/api/audio', { action: 'session', id: inp.dataset.audioSession, volume: Number(inp.value) }));
+  on('[data-audio-mic]', 'onclick', async () => { await api('POST', '/api/audio', { action: 'mic-mute' }); await refreshStatus(); });
+  on('[data-audio-mute]', 'onclick', async () => { await api('POST', '/api/audio', { action: 'master-mute' }); await refreshStatus(); });
+  on('[data-media]', 'onclick', (btn) => api('POST', '/api/media', { action: btn.dataset.media }));
+  on('[data-proc-end]', 'onclick', async (btn) => {
+    const name = btn.dataset.procName || 'process';
+    if (btn.dataset.armed !== '1') {
+      btn.dataset.armed = '1';
+      btn.textContent = 'Sure?';
+      interacting = true;
+      setTimeout(() => { interacting = false; if (btn.isConnected) { btn.dataset.armed = '0'; btn.textContent = 'End'; } }, 3500);
+      return;
+    }
+    await api('POST', '/api/processes/terminate', { pid: Number(btn.dataset.procEnd) });
+    toast(`Ended ${name}`);
   });
-  document.querySelectorAll('[data-audio-mic]').forEach((btn) => {
-    btn.onclick = async () => { await api('POST', '/api/audio', { action: 'mic-mute' }); await refreshStatus(); };
+  on('[data-action="export-report"]', 'onclick', downloadHealthReport);
+  on('[data-action="dock-sonora"]', 'onclick', dockSonora);
+  on('[data-action="cycle-viz"]', 'onclick', (b) => {
+    const order = ['spectrum', 'oscilloscope', 'vectorscope'];
+    state.vizMode = order[(order.indexOf(state.vizMode) + 1) % order.length];
+    b.textContent = state.vizMode;
   });
-  document.querySelectorAll('[data-media]').forEach((btn) => {
-    btn.onclick = async () => {
-      try {
-        await api('POST', '/api/media', { action: btn.dataset.media });
-        toast(`Media: ${btn.dataset.media}`);
-      } catch (e) { toast(e.message); }
-    };
+  on('[data-timer]', 'onclick', (b) => {
+    if (b.dataset.timer === 'toggle') state.timerRunning = !state.timerRunning;
+    else { state.timerRunning = false; state.timerSec = state.timerPreset; }
+    renderGrid();
   });
-  document.querySelectorAll('[data-proc-end]').forEach((btn) => {
-    btn.onclick = async () => {
-      const name = btn.dataset.procName || 'process';
-      const pid = Number(btn.dataset.procEnd);
-      if (btn.dataset.armed !== '1') {
-        btn.dataset.armed = '1';
-        btn.textContent = 'Confirm';
-        setTimeout(() => { if (btn.isConnected) { btn.dataset.armed = '0'; btn.textContent = 'End'; } }, 3500);
-        return;
-      }
-      try {
-        await api('POST', '/api/processes/terminate', { pid });
-        toast(`Requested end: ${name} (${pid})`);
-      } catch (e) { toast(e.message); }
-    };
-  });
-  document.querySelectorAll('[data-action="export-report"]').forEach((b) => b.onclick = downloadHealthReport);
-  document.querySelectorAll('[data-action="dock-sonora"]').forEach((b) => b.onclick = dockSonora);
-  document.querySelectorAll('[data-action="cycle-viz"]').forEach((b) => {
-    b.onclick = () => {
-      const order = ['spectrum', 'oscilloscope', 'vectorscope'];
-      state.vizMode = order[(order.indexOf(state.vizMode) + 1) % order.length];
-      b.textContent = state.vizMode.toUpperCase();
-    };
-  });
-  document.querySelectorAll('[data-timer]').forEach((b) => {
-    b.onclick = () => {
-      if (b.dataset.timer === 'toggle') state.timerRunning = !state.timerRunning;
-      else { state.timerRunning = false; state.timerSec = 25 * 60; }
-      renderGrid();
-    };
+  on('[data-timer-preset]', 'onclick', (b) => {
+    state.timerPreset = Number(b.dataset.timerPreset) * 60;
+    state.timerSec = state.timerPreset;
+    state.timerRunning = false;
+    renderGrid();
   });
   const sp = document.getElementById('scratchpad');
-  if (sp) sp.onchange = () => api('POST', '/api/ui-state', { notes: sp.value });
+  if (sp) sp.onchange = run(() => api('POST', '/api/ui-state', { notes: sp.value }));
 
-  // Edit grid controls
+  // Layout editing
   document.querySelectorAll('[data-resize-w]').forEach((btn) => {
     btn.onclick = () => {
       const page = state.pages.find((p) => p.id === state.activePage);
       const t = page.tiles[Number(btn.dataset.idx)];
       t.col = Math.max(2, Math.min(12, t.col + Number(btn.dataset.resizeW)));
+      saveLayout();
       renderGrid();
     };
   });
@@ -490,9 +576,20 @@ function bindTileHandlers() {
       const i = Number(btn.dataset.swapNext);
       const j = (i + 1) % page.tiles.length;
       [page.tiles[i], page.tiles[j]] = [page.tiles[j], page.tiles[i]];
+      saveLayout();
       renderGrid();
     };
   });
+}
+
+function saveLayout() {
+  try { localStorage.setItem('edgeStudio.pages', JSON.stringify(state.pages)); } catch {}
+}
+function loadLayout() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('edgeStudio.pages') || 'null');
+    if (Array.isArray(saved) && saved.length && saved.every((p) => p.id && Array.isArray(p.tiles))) state.pages = saved;
+  } catch {}
 }
 
 async function downloadHealthReport() {
@@ -500,84 +597,94 @@ async function downloadHealthReport() {
   const blob = new Blob([html], { type: 'text/html' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `xeneon-health-report-${new Date().toISOString().slice(0, 10)}.html`;
+  a.download = `pc-health-report-${new Date().toISOString().slice(0, 10)}.html`;
   a.click();
-  toast('Exported standalone HTML Health Report');
+  toast('Health report saved');
 }
 
 async function dockSonora() {
   const res = await api('POST', '/api/sonora/dock', { side: 'left-dock' });
   applyLayoutClass(res.layout.mode);
   if (window.xeneonShell?.setGeometry) await window.xeneonShell.setGeometry(res.layout.mode);
-  toast('Split-Dock active: Cockpit Left 1280×720 · Sonora Zone Right 1280×720');
+  toast(res.snapResult?.ok ? 'Sonora moved to the right half' : 'Dashboard on the left half — open Sonora to fill the right');
   renderGrid();
 }
 
-async function refreshStatus() {
-  state.snapshot = await api('GET', '/api/status');
-  state.history = state.snapshot.history || [];
-  applyTheme(state.snapshot.uiState?.theme, state.snapshot.uiState?.customTheme);
-  applyLayoutClass(state.snapshot.uiState?.layoutMode);
+function ingestSnapshot(data) {
+  state.snapshot = data;
+  state.history = data.history || [];
+  applyTheme(data.uiState?.theme, data.uiState?.customTheme);
+  applyLayoutClass(data.uiState?.layoutMode);
   renderHeaderMeta();
   renderRail();
   renderGrid();
+  refreshArtwork();
+}
+
+async function refreshStatus() {
+  ingestSnapshot(await api('GET', '/api/status'));
 }
 
 // Header controls
-document.getElementById('presetSelect').onchange = async (e) => {
+document.getElementById('presetSelect').onchange = run(async (e) => {
   const res = await api('POST', '/api/presets/apply', { name: e.target.value, source: 'manual' });
-  state.activePage = res.preset.defaultPage;
-  applyTheme(res.preset.theme);
-  applyLayoutClass(res.preset.layoutMode);
-  toast(`Applied preset: ${res.preset.label}`);
+  if (res.preset.defaultPage && state.pages.some((p) => p.id === res.preset.defaultPage)) state.activePage = res.preset.defaultPage;
+  toast(`Preset: ${res.preset.label}`);
   await refreshStatus();
-};
-document.getElementById('layoutSelect').onchange = async (e) => {
+});
+document.getElementById('layoutSelect').onchange = run(async (e) => {
   const mode = e.target.value;
   await api('POST', '/api/geometry', { mode });
   applyLayoutClass(mode);
   if (window.xeneonShell?.setGeometry) await window.xeneonShell.setGeometry(mode);
   renderGrid();
-};
-document.getElementById('btnDockSonora').onclick = dockSonora;
-document.getElementById('btnThemeCycle').onclick = async () => {
+});
+document.getElementById('btnDockSonora').onclick = run(dockSonora);
+document.getElementById('btnThemeCycle').onclick = run(async () => {
   const cur = document.body.dataset.theme;
   const idx = THEMES.findIndex((t) => t.id === cur);
   const next = THEMES[(idx + 1) % THEMES.length];
   applyTheme(next.id, state.snapshot?.uiState?.customTheme);
   await api('POST', '/api/ui-state', { theme: next.id });
-  toast(`Theme → ${next.label}`);
-};
-document.getElementById('btnBlank').onclick = async () => {
+});
+document.getElementById('btnBlank').onclick = run(async () => {
   const isOn = state.snapshot?.hardware?.readable?.powerMode === 'on';
   await api('POST', '/api/hardware/power', { action: isOn ? 'blank' : 'unblank' });
   await refreshStatus();
-};
+});
 document.getElementById('btnEditGrid').onclick = (e) => {
   state.editMode = !state.editMode;
   e.currentTarget.classList.toggle('active', state.editMode);
   renderGrid();
 };
+document.getElementById('btnResetLayout')?.addEventListener('click', () => {
+  state.pages = structuredClone(DEFAULT_GRID_PAGES);
+  saveLayout();
+  renderRail();
+  renderGrid();
+  toast('Layout reset');
+});
 
-// Clean-screen touch lock (2s hold to unlock)
+// Cleaning mode: blocks touches so you can wipe the screen (hold 2 s to exit)
 const lockOverlay = document.getElementById('touchLockOverlay');
 const unlockBtn = document.getElementById('btnUnlockHold');
 document.getElementById('btnTouchLock').onclick = () => lockOverlay.classList.remove('hidden');
 let holdTimer = null;
 let holdStart = 0;
+const HOLD_LABEL = 'Hold to exit';
 const startHold = () => {
   holdStart = Date.now();
   holdTimer = setInterval(() => {
     const pct = Math.min(100, Math.round(((Date.now() - holdStart) / 1800) * 100));
-    unlockBtn.textContent = `Hold to Unlock (${pct}%)`;
+    unlockBtn.textContent = `${HOLD_LABEL} · ${pct}%`;
     if (pct >= 100) {
       clearInterval(holdTimer);
       lockOverlay.classList.add('hidden');
-      unlockBtn.textContent = 'Hold to Unlock (0%)';
+      unlockBtn.textContent = HOLD_LABEL;
     }
   }, 50);
 };
-const endHold = () => { clearInterval(holdTimer); unlockBtn.textContent = 'Hold to Unlock (0%)'; };
+const endHold = () => { clearInterval(holdTimer); unlockBtn.textContent = HOLD_LABEL; };
 unlockBtn.onpointerdown = startHold;
 unlockBtn.onpointerup = endHold;
 unlockBtn.onpointerleave = endHold;
@@ -590,13 +697,7 @@ function connectWs() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'snapshot') {
-        state.snapshot = msg.data;
-        state.history = msg.data.history || [];
-        applyTheme(msg.data.uiState?.theme, msg.data.uiState?.customTheme);
-        applyLayoutClass(msg.data.uiState?.layoutMode);
-        renderHeaderMeta();
-        renderRail();
-        renderGrid();
+        ingestSnapshot(msg.data);
       } else if (msg.type === 'telemetry') {
         if (!state.snapshot) return;
         state.snapshot.telemetry = msg.data.telemetry;
@@ -605,37 +706,52 @@ function connectWs() {
         state.history.push({
           cpuLoadPct: msg.data.telemetry?.cpu?.loadPct ?? 0,
           gpuLoadPct: msg.data.telemetry?.gpus?.[0]?.loadPct ?? 0,
-          cloudflareMs: msg.data.telemetry?.network?.cloudflareMs ?? 12,
+          pingMs: msg.data.telemetry?.network?.pingMs ?? null,
         });
-        if (state.history.length > 60) state.history.shift();
+        if (state.history.length > 120) state.history.shift();
         renderHeaderMeta();
-        drawLiveVisuals();
-      } else if (msg.type === 'preset' || msg.type === 'hardware') {
-        refreshStatus();
+        renderGridIfIdle();
+        refreshArtwork();
+      } else if (msg.type === 'obs') {
+        if (!state.snapshot) return;
+        state.snapshot.obs = msg.data;
+        renderGridIfIdle();
+      } else if (msg.type === 'alert') {
+        toast(`⚠ ${msg.data?.label || 'Health alert'}${msg.data?.value ? `: ${msg.data.value}` : ''}`);
+      } else if (['preset', 'hardware', 'macros', 'geometry', 'sonora'].includes(msg.type)) {
+        refreshStatus().catch(() => {});
       }
     } catch {}
   };
   ws.onclose = () => setTimeout(connectWs, 2000);
 }
 
-// Clock & passive viz loop
+// Clock + timer
 setInterval(() => {
-  document.getElementById('clockPill').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  if (state.timerRunning && state.timerSec > 0) state.timerSec -= 1;
+  const now = new Date();
+  document.getElementById('clockPill').textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const big = document.querySelector('[data-clock-big]');
+  if (big) big.textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (state.timerRunning && state.timerSec > 0) {
+    state.timerSec -= 1;
+    const d = document.querySelector('[data-timer-display]');
+    if (d) d.textContent = `${String(Math.floor(state.timerSec / 60)).padStart(2, '0')}:${String(state.timerSec % 60).padStart(2, '0')}`;
+    if (state.timerSec === 0) {
+      state.timerRunning = false;
+      toast('⏰ Focus session done');
+      renderGrid();
+    }
+  }
 }, 1000);
+
+// Weather / calendar / Home Assistant refresh in the background on the server; pick up changes periodically.
+setInterval(() => { if (!interacting) refreshStatus().catch(() => {}); }, 30000);
 
 function animLoop(now) {
   const c = document.getElementById('passiveVizCanvas');
   if (c) {
     const cs = getComputedStyle(document.body);
-    drawPassiveAudioViz(
-      c,
-      state.vizMode,
-      now / 1000,
-      state.snapshot?.telemetry?.audio?.peak ?? 0.35,
-      cs.getPropertyValue('--accent').trim() || '#f59e0b',
-      cs.getPropertyValue('--accent-2').trim() || '#38bdf8',
-    );
+    drawPassiveAudioViz(c, state.vizMode, now / 1000, 0.35, cs.getPropertyValue('--accent').trim() || '#f59e0b', cs.getPropertyValue('--accent-2').trim() || '#38bdf8');
   }
   requestAnimationFrame(animLoop);
 }
@@ -645,4 +761,5 @@ if (window.xeneonShell?.onToggleTouchLock) {
   window.xeneonShell.onToggleTouchLock(() => lockOverlay.classList.toggle('hidden'));
 }
 
-refreshStatus().then(connectWs);
+loadLayout();
+refreshStatus().then(connectWs).catch((e) => { toast(e.message); connectWs(); });

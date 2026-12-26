@@ -146,7 +146,7 @@ test('VirtualXeneonDevice emulates firmware 20250714V1 HID, DDC/CI, angle, and U
   assert.notEqual(afterFixedWrite.red, 200);
   assert.deepEqual(dev.getInternalSnapshot().storedUserGains, beforeUser);
 
-  // Switching VCP 0x14 to User (0x0B) unlocks lossless RGB gain writes
+  // Switching VCP 0x14 to User (0x0B) enables RGB gain writes
   dev.writeVcp(VCP_CODES.COLOR_PRESET, COLOR_PRESETS.user);
   dev.transactHid(buildHidWriteFrame(0x03, 0x01, 200));
   dev.transactHid(buildHidWriteFrame(0x03, 0x02, 185));

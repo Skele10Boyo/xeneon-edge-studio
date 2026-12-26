@@ -33,7 +33,7 @@ test('OSD_MENU matches exact firmware 20250714V1 page order and DCR skip rule', 
   assert.equal(sOn.entry, 2);
 });
 
-test('exhaustive single-lost-key proof passes for all 10 hidden OSD-only settings under DCR off and on', () => {
+test('dropped-key safety check passes for all 10 menu-only settings under DCR off and on', () => {
   for (const dcrActive of [false, true]) {
     for (const def of MENU_ONLY_SETTINGS) {
       if (def.kind === 'slider') {
