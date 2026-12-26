@@ -1,16 +1,27 @@
 import { drawSparkline, drawRadialGauge, drawPassiveAudioViz } from './charts.mjs';
-import { DEFAULT_GRID_PAGES, THEMES } from './widgets.mjs';
+import { DEFAULT_GRID_PAGES, WIDGET_CATALOG, WIDGET_CATEGORIES, THEMES } from './widgets.mjs';
+import { renderDeskWidget, bindDeskHandlers, tickDeskWidgets, drawDeskCanvases, DESK_SYNC_WIDGETS } from './desk-widgets.mjs';
+import { AMBIENT_SCENES, ambientArt } from './ambient-art.mjs';
+
+const TELEMETRY_WIDGETS = new Set([
+  'cpu-matrix', 'gpu-radar', 'health-score', 'smart-storage',
+  'network-quality', 'process-watchdog', 'now-playing', 'sonora-mixer',
+]);
 
 const state = {
   snapshot: null,
   activePage: 'system',
   pages: structuredClone(DEFAULT_GRID_PAGES),
+  layoutLoadedFromServer: false,
   editMode: false,
   vizMode: 'spectrum',
   timerSec: 25 * 60,
   timerPreset: 25 * 60,
   timerRunning: false,
   deckPage: 0,
+  customWidgetIdx: 0,
+  galleryCategory: 'All',
+  gallerySearch: '',
   history: [],
   artKey: '',
   artUrl: '',
@@ -69,11 +80,20 @@ function applyLayoutClass(mode) {
   if (sel) sel.value = mode || 'full';
 }
 
+function currentPage() {
+  let page = state.pages.find((p) => p.id === state.activePage);
+  if (!page) {
+    page = state.pages[0];
+    state.activePage = page.id;
+  }
+  return page;
+}
+
 function renderRail() {
   const host = document.getElementById('railPages');
   host.innerHTML = state.pages.map((p) => `
-    <button class="rail-btn ${p.id === state.activePage ? 'active' : ''}" data-page="${p.id}">
-      <span class="ico">${p.icon || '◈'}</span><span>${esc(p.label)}</span>
+    <button class="rail-btn ${p.id === state.activePage ? 'active' : ''}" data-page="${esc(p.id)}">
+      <span class="ico">${esc(p.icon || '◈')}</span><span>${esc(p.label)}</span>
     </button>
   `).join('');
   host.querySelectorAll('button[data-page]').forEach((btn) => {
@@ -89,8 +109,7 @@ function renderRail() {
 function renderHeaderMeta() {
   const s = state.snapshot;
   if (!s) return;
-  const activePageObj = state.pages.find((p) => p.id === state.activePage) || state.pages[0];
-  document.getElementById('hdrPageTitle').textContent = activePageObj.label;
+  document.getElementById('hdrPageTitle').textContent = currentPage().label;
 
   const h = s.health || { score: 100, grade: 'Good' };
   const pill = document.getElementById('healthPill');
@@ -159,8 +178,11 @@ function displayControls(s, compact) {
     </div>`;
 }
 
-function widgetHtml(widgetId, rowSpan = 2) {
+function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
   const s = state.snapshot;
+  const deskOut = renderDeskWidget(widgetId, rowSpan, s);
+  if (deskOut !== null) return deskOut;
+
   const t = s.telemetry || {};
   const gpu = t.gpus?.[0] || null;
   const disk = t.disks?.[0] || null;
@@ -296,10 +318,11 @@ function widgetHtml(widgetId, rowSpan = 2) {
       if (state.deckPage >= pages.length) state.deckPage = 0;
       const page = pages[state.deckPage];
       const tiles = page?.tiles || [];
+      const deckCols = colSpan >= 10 ? 8 : colSpan >= 7 ? 6 : 4;
       return `
         ${tileHdr('Deck', pages.length > 1 ? pages.map((p, i) => `<button class="btn btn-xs ${i === state.deckPage ? 'active' : ''}" data-deck-page="${i}">${esc(p.name)}</button>`).join(' ') : `${tiles.length} keys`)}
         <div class="tile-body">
-          ${tiles.length ? `<div class="deck-grid">${tiles.map((k, idx) => `<button class="deck-key" style="border-color:${esc(k.color)}66;box-shadow:inset 0 0 22px ${esc(k.color)}20" data-macro-idx="${idx}" title="${esc(k.label)}"><span class="d-ico">${esc(k.icon)}</span><span>${esc(k.label)}</span></button>`).join('')}</div>`
+          ${tiles.length ? `<div class="deck-grid" style="grid-template-columns:repeat(${deckCols},minmax(0,1fr));">${tiles.map((k, idx) => `<button class="deck-key" style="border-color:${esc(k.color)}66;box-shadow:inset 0 0 22px ${esc(k.color)}20" data-macro-idx="${idx}" title="${esc(k.label)}"><span class="d-ico">${esc(k.icon)}</span><span>${esc(k.label)}</span></button>`).join('')}</div>`
             : emptyState('No keys yet. Add some in Control Center → Deck.')}
         </div>`;
     }
@@ -354,30 +377,7 @@ function widgetHtml(widgetId, rowSpan = 2) {
           ${w ? `<div class="kv-row"><span class="big-num">${w.temp}${esc(w.tempUnit)}</span><span class="sub-num">${esc(w.condition)} · feels ${w.feelsLike}° · ${w.wind} ${esc(w.windUnit)}</span></div>
             ${rowSpan > 1 && w.daily?.length ? `<div class="ctrl-grid-3">${w.daily.slice(0, 3).map((d) => `<div class="chip col"><span>${new Date(`${d.date}T12:00`).toLocaleDateString([], { weekday: 'short' })}</span><strong>${d.hi}° / ${d.lo}°</strong><span class="sub-num">${esc(d.label)}${d.rainPct != null ? ` · ${d.rainPct}%` : ''}</span></div>`).join('')}</div>` : ''}`
             : emptyState(s.integrationStatus?.weather?.error ? `Weather unavailable: ${esc(s.integrationStatus.weather.error)}` : city ? `Loading weather for ${esc(city)}…` : 'Set your city in Control Center → Settings.')}
-          ${clocks ? `<div class="ctrl-grid">${clocks}</div>` : ''}
-        </div>`;
-    }
-
-    case 'big-clock': {
-      const now = new Date();
-      return `
-        <div class="tile-body clock-tile">
-          <div class="clock-big mono" data-clock-big>${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
-          <div class="sub-num" data-clock-date>${now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}</div>
-          ${t.uptimeSec ? `<div class="sub-num">PC uptime ${Math.floor(t.uptimeSec / 86400)}d ${Math.floor((t.uptimeSec % 86400) / 3600)}h</div>` : ''}
-        </div>`;
-    }
-
-    case 'ics-calendar': {
-      const evs = s.uiState?.calendarCache || [];
-      const hasUrl = Boolean(s.uiState?.integrations?.icsUrl);
-      const when = (e) => (e.startsInMinutes <= 0 ? 'now' : e.startsInMinutes < 60 ? `in ${e.startsInMinutes} min` : new Date(e.start).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }));
-      return `
-        ${tileHdr('Calendar', hasUrl ? `${evs.length} upcoming` : '')}
-        <div class="tile-body" style="overflow-y:auto;">
-          ${!hasUrl ? emptyState('Paste a calendar ICS link (Google, Outlook, iCloud) in Control Center → Settings.')
-            : evs.length ? evs.slice(0, rowSpan > 1 ? 4 : 2).map((e) => `<div class="event ${e.startsInMinutes <= 10 ? 'soon' : ''}"><div class="event-title">${esc(e.summary)}</div><div class="sub-num">${when(e)}${e.location ? ` · ${esc(e.location)}` : ''}</div></div>`).join('')
-            : emptyState('Nothing coming up.')}
+          ${rowSpan > 1 && clocks ? `<div class="ctrl-grid">${clocks}</div>` : ''}
         </div>`;
     }
 
@@ -385,24 +385,29 @@ function widgetHtml(widgetId, rowSpan = 2) {
       const mm = String(Math.floor(state.timerSec / 60)).padStart(2, '0');
       const ss = String(state.timerSec % 60).padStart(2, '0');
       return `
-        ${tileHdr('Focus Timer', state.timerRunning ? 'Running' : 'Paused')}
+        ${tileHdr('Focus Timer & Notes', state.timerRunning ? 'Running' : 'Paused')}
         <div class="tile-body">
           <div class="kv-row">
             <span class="big-num mono" data-timer-display>${mm}:${ss}</span>
             <div style="display:flex;gap:6px;">
-              <button class="btn primary" data-timer="toggle">${state.timerRunning ? 'Pause' : 'Start'}</button>
-              <button class="btn" data-timer="reset">Reset</button>
+              ${[15, 25, 50].map((m) => `<button class="btn btn-xs ${state.timerPreset === m * 60 ? 'active' : ''}" data-timer-preset="${m}">${m}m</button>`).join('')}
+              <button class="btn primary btn-xs" data-timer="toggle">${state.timerRunning ? 'Pause' : 'Start'}</button>
+              <button class="btn btn-xs" data-timer="reset">Reset</button>
             </div>
           </div>
-          <div style="display:flex;gap:6px;">${[15, 25, 50].map((m) => `<button class="btn btn-xs ${state.timerPreset === m * 60 ? 'active' : ''}" data-timer-preset="${m}">${m} min</button>`).join('')}</div>
-          ${rowSpan > 1 ? `<textarea class="input-sm" id="scratchpad" placeholder="Notes…" style="flex:1;resize:none;">${esc(s.uiState?.notes || '')}</textarea>` : ''}
+          <textarea class="input-sm" id="scratchpad" placeholder="Scratchpad notes…" style="flex:1;resize:none;">${esc(s.uiState?.notes || '')}</textarea>
         </div>`;
     }
 
     case 'custom-slot': {
-      const cw = s.customWidgets?.[0];
+      const list = s.customWidgets || [];
+      if (state.customWidgetIdx >= list.length) state.customWidgetIdx = 0;
+      const cw = list[state.customWidgetIdx];
+      const picker = list.length > 1
+        ? `<select class="select-sm" data-cw-pick="1" style="padding:1px 6px;font-size:10px;">${list.map((x, i) => `<option value="${i}" ${i === state.customWidgetIdx ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`
+        : (cw ? esc(cw.name) : '');
       return `
-        ${tileHdr('Custom Widget', cw ? esc(cw.name) : '')}
+        ${tileHdr('Custom Widget', picker)}
         <div class="tile-body">
           ${cw ? `<iframe src="/widgets/custom/${encodeURIComponent(cw.id)}/index.html" sandbox="allow-scripts" style="width:100%;height:100%;border:0;border-radius:10px;"></iframe>` : emptyState('Import an HTML or .icuewidget file in Control Center → Widgets.')}
         </div>`;
@@ -413,33 +418,72 @@ function widgetHtml(widgetId, rowSpan = 2) {
   }
 }
 
+function editBarHtml(tile, idx, total) {
+  const opts = WIDGET_CATALOG.map((w) => `<option value="${esc(w.id)}" ${w.id === tile.widget || (tile.widget === 'display-unlocker' && w.id === 'display-controls') ? 'selected' : ''}>${esc(w.name)}</option>`).join('');
+  return `<div class="edit-bar">
+    <select data-tile-widget="${idx}" title="Swap widget">${opts}</select>
+    <button data-resize-w="-1" data-idx="${idx}" title="Narrower">−</button>
+    <button data-resize-w="1" data-idx="${idx}" title="Wider">+</button>
+    <button data-resize-h="${idx}" title="Cycle height (1/2/3 rows)">↕${tile.row}</button>
+    <button data-swap="-1" data-idx="${idx}" title="Move left" ${idx === 0 ? 'disabled' : ''}>◀</button>
+    <button data-swap="1" data-idx="${idx}" title="Move right" ${idx === total - 1 ? 'disabled' : ''}>▶</button>
+    <button data-tile-del="${idx}" title="Remove tile" style="border-color:var(--crit);color:#fb7185;">✕</button>
+  </div>`;
+}
+
+function tileMarkup(tile, idx, total) {
+  return `
+    <section class="tile ${state.editMode ? 'editing' : ''}" data-tile-idx="${idx}" data-widget="${esc(tile.widget)}" style="grid-column: span ${Math.min(12, Math.max(2, tile.col))}; grid-row: span ${Math.min(3, Math.max(1, tile.row))};">
+      ${state.editMode ? editBarHtml(tile, idx, total) : ''}
+      ${widgetHtml(tile.widget, tile.row, tile.col)}
+    </section>`;
+}
+
 function renderGrid() {
   if (!state.snapshot) return;
   const grid = document.getElementById('stripGrid');
-  const page = state.pages.find((p) => p.id === state.activePage) || state.pages[0];
-  grid.innerHTML = page.tiles.map((tile, idx) => `
-    <section class="tile ${state.editMode ? 'editing' : ''}" data-tile-idx="${idx}" style="grid-column: span ${Math.min(12, Math.max(2, tile.col))}; grid-row: span ${Math.min(3, Math.max(1, tile.row))};">
-      ${state.editMode ? `<div class="edit-bar"><button data-resize-w="-1" data-idx="${idx}">−</button><button data-resize-w="1" data-idx="${idx}">+</button><button data-swap-next="${idx}">⇄</button></div>` : ''}
-      ${widgetHtml(tile.widget, tile.row)}
-    </section>
-  `).join('');
-
+  const page = currentPage();
+  grid.innerHTML = page.tiles.map((tile, idx) => tileMarkup(tile, idx, page.tiles.length)).join('');
   bindTileHandlers();
   drawLiveVisuals();
 }
 
-// Re-render tiles on live data, but never while the user is dragging a slider or typing.
+/** Surgically re-renders all visible tiles showing a given widget id (preserves other tiles/canvases/inputs). */
+function renderTile(widgetId) {
+  if (!state.snapshot || state.editMode) return;
+  const page = currentPage();
+  document.querySelectorAll(`.tile[data-widget="${CSS.escape(widgetId)}"]`).forEach((el) => {
+    if (el.contains(document.activeElement) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+    const idx = Number(el.dataset.tileIdx);
+    const tile = page.tiles[idx];
+    if (!tile) return;
+    el.innerHTML = widgetHtml(tile.widget, tile.row, tile.col);
+  });
+  bindTileHandlers();
+  drawLiveVisuals();
+}
+
+function renderTilesInSet(widgetSet) {
+  if (!state.snapshot || state.editMode || interacting) return;
+  const page = currentPage();
+  let changed = false;
+  document.querySelectorAll('.tile[data-widget]').forEach((el) => {
+    const w = el.dataset.widget;
+    if (!widgetSet.has(w)) return;
+    if (el.contains(document.activeElement) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+    const idx = Number(el.dataset.tileIdx);
+    const tile = page.tiles[idx];
+    if (!tile) return;
+    el.innerHTML = widgetHtml(tile.widget, tile.row, tile.col);
+    changed = true;
+  });
+  if (changed) bindTileHandlers();
+  drawLiveVisuals();
+}
+
 let interacting = false;
 document.addEventListener('pointerdown', (e) => { if (e.target.closest?.('input,select,textarea')) interacting = true; });
 document.addEventListener('pointerup', () => { setTimeout(() => { interacting = false; }, 300); });
-function renderGridIfIdle() {
-  const ae = document.activeElement;
-  if (interacting || state.editMode || (ae && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName) && ae.closest('#stripGrid'))) {
-    drawLiveVisuals();
-    return;
-  }
-  renderGrid();
-}
 
 async function refreshArtwork() {
   const m = state.snapshot?.telemetry?.media;
@@ -453,7 +497,7 @@ async function refreshArtwork() {
     const res = await fetch('/api/media/artwork');
     if (res.status === 200) {
       state.artUrl = URL.createObjectURL(await res.blob());
-      renderGridIfIdle();
+      renderTile('now-playing');
     }
   } catch {}
 }
@@ -467,7 +511,6 @@ function drawLiveVisuals() {
   const hScore = state.snapshot?.health?.score ?? 100;
   drawRadialGauge(document.getElementById('healthGauge'), hScore, hScore >= 80 ? '#10b981' : hScore >= 55 ? '#f59e0b' : '#f43f5e');
 
-  // Share telemetry with sandboxed custom widgets
   document.querySelectorAll('iframe[src^="/widgets/custom/"]').forEach((fr) => {
     try { fr.contentWindow?.postMessage({ type: 'xeneon-telemetry', payload: state.snapshot?.telemetry }, '*'); } catch {}
   });
@@ -501,7 +544,7 @@ function bindTileHandlers() {
   });
   on('[data-osd]', 'onclick', (btn) => api('POST', '/api/osd/action', { action: btn.dataset.osd }));
   on('[data-osd-key]', 'onclick', (btn) => api('POST', '/api/osd/action', { action: 'key', key: btn.dataset.osdKey }));
-  on('[data-deck-page]', 'onclick', (btn) => { state.deckPage = Number(btn.dataset.deckPage); renderGrid(); });
+  on('[data-deck-page]', 'onclick', (btn) => { state.deckPage = Number(btn.dataset.deckPage); renderTile('macro-deck'); });
   on('[data-macro-idx]', 'onclick', async (btn) => {
     const tile = state.snapshot?.macros?.[state.deckPage]?.tiles?.[Number(btn.dataset.macroIdx)];
     if (!tile) return;
@@ -527,6 +570,7 @@ function bindTileHandlers() {
   on('[data-audio-mic]', 'onclick', async () => { await api('POST', '/api/audio', { action: 'mic-mute' }); await refreshStatus(); });
   on('[data-audio-mute]', 'onclick', async () => { await api('POST', '/api/audio', { action: 'master-mute' }); await refreshStatus(); });
   on('[data-media]', 'onclick', (btn) => api('POST', '/api/media', { action: btn.dataset.media }));
+  on('[data-cw-pick]', 'onchange', (sel) => { state.customWidgetIdx = Number(sel.value); renderTile('custom-slot'); });
   on('[data-proc-end]', 'onclick', async (btn) => {
     const name = btn.dataset.procName || 'process';
     if (btn.dataset.armed !== '1') {
@@ -549,48 +593,161 @@ function bindTileHandlers() {
   on('[data-timer]', 'onclick', (b) => {
     if (b.dataset.timer === 'toggle') state.timerRunning = !state.timerRunning;
     else { state.timerRunning = false; state.timerSec = state.timerPreset; }
-    renderGrid();
+    renderTile('focus-notes');
   });
   on('[data-timer-preset]', 'onclick', (b) => {
     state.timerPreset = Number(b.dataset.timerPreset) * 60;
     state.timerSec = state.timerPreset;
     state.timerRunning = false;
-    renderGrid();
+    renderTile('focus-notes');
   });
   const sp = document.getElementById('scratchpad');
   if (sp) sp.onchange = run(() => api('POST', '/api/ui-state', { notes: sp.value }));
 
-  // Layout editing
+  // Desk widget handlers
+  bindDeskHandlers({
+    api,
+    toast,
+    getSnapshot: () => state.snapshot,
+    setDesk: (snap) => { if (state.snapshot) state.snapshot.desk = snap; },
+    renderGrid,
+    renderTile,
+    openAmbientFullscreen,
+  });
+
+  // Layout edit bar handlers
+  document.querySelectorAll('[data-tile-widget]').forEach((sel) => {
+    sel.onchange = () => {
+      currentPage().tiles[Number(sel.dataset.tileWidget)].widget = sel.value;
+      saveLayout();
+      renderGrid();
+    };
+  });
   document.querySelectorAll('[data-resize-w]').forEach((btn) => {
     btn.onclick = () => {
-      const page = state.pages.find((p) => p.id === state.activePage);
-      const t = page.tiles[Number(btn.dataset.idx)];
+      const t = currentPage().tiles[Number(btn.dataset.idx)];
       t.col = Math.max(2, Math.min(12, t.col + Number(btn.dataset.resizeW)));
       saveLayout();
       renderGrid();
     };
   });
-  document.querySelectorAll('[data-swap-next]').forEach((btn) => {
+  document.querySelectorAll('[data-resize-h]').forEach((btn) => {
     btn.onclick = () => {
-      const page = state.pages.find((p) => p.id === state.activePage);
-      const i = Number(btn.dataset.swapNext);
-      const j = (i + 1) % page.tiles.length;
+      const t = currentPage().tiles[Number(btn.dataset.resizeH)];
+      t.row = (t.row % 3) + 1;
+      saveLayout();
+      renderGrid();
+    };
+  });
+  document.querySelectorAll('[data-swap]').forEach((btn) => {
+    btn.onclick = () => {
+      const page = currentPage();
+      const i = Number(btn.dataset.idx);
+      const j = i + Number(btn.dataset.swap);
+      if (j < 0 || j >= page.tiles.length) return;
       [page.tiles[i], page.tiles[j]] = [page.tiles[j], page.tiles[i]];
+      saveLayout();
+      renderGrid();
+    };
+  });
+  document.querySelectorAll('[data-tile-del]').forEach((btn) => {
+    btn.onclick = () => {
+      currentPage().tiles.splice(Number(btn.dataset.tileDel), 1);
       saveLayout();
       renderGrid();
     };
   });
 }
 
-function saveLayout() {
-  try { localStorage.setItem('edgeStudio.pages', JSON.stringify(state.pages)); } catch {}
+function validPages(pages) {
+  return Array.isArray(pages) && pages.length && pages.every((p) => p.id && Array.isArray(p.tiles));
 }
-function loadLayout() {
+
+function saveLayout() {
+  try { localStorage.setItem('edgeStudio.pages.v2', JSON.stringify(state.pages)); } catch {}
+  api('POST', '/api/ui-state', { gridPages: state.pages }).catch(() => {});
+}
+
+function loadLayoutLocal() {
   try {
-    const saved = JSON.parse(localStorage.getItem('edgeStudio.pages') || 'null');
-    if (Array.isArray(saved) && saved.length && saved.every((p) => p.id && Array.isArray(p.tiles))) state.pages = saved;
+    const saved = JSON.parse(localStorage.getItem('edgeStudio.pages.v2') || 'null');
+    if (validPages(saved)) state.pages = saved;
   } catch {}
 }
+
+/* ---------------- App & Widget Gallery ---------------- */
+
+const galleryOverlay = document.getElementById('appGalleryOverlay');
+function renderGallery() {
+  const catsHost = document.getElementById('galleryCats');
+  const gridHost = document.getElementById('galleryGrid');
+  const countEl = document.getElementById('galleryCount');
+  const allCats = ['All', ...WIDGET_CATEGORIES];
+  catsHost.innerHTML = allCats.map((c) => `<button class="btn btn-xs ${state.galleryCategory === c ? 'active' : ''}" data-gcat="${esc(c)}">${esc(c)}</button>`).join('');
+  catsHost.querySelectorAll('[data-gcat]').forEach((b) => {
+    b.onclick = () => { state.galleryCategory = b.dataset.gcat; renderGallery(); };
+  });
+
+  const q = state.gallerySearch.trim().toLowerCase();
+  const filtered = WIDGET_CATALOG.filter((w) => {
+    if (state.galleryCategory !== 'All' && w.category !== state.galleryCategory) return false;
+    if (q && !`${w.name} ${w.desc} ${w.category}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  countEl.textContent = `${filtered.length} of ${WIDGET_CATALOG.length} widgets`;
+  gridHost.innerHTML = filtered.map((w) => `
+    <div class="gallery-card">
+      <div class="gallery-card-top">
+        <span style="display:flex;align-items:center;gap:6px;"><span class="gallery-ico">${esc(w.icon)}</span><strong>${esc(w.name)}</strong></span>
+        <span class="sub-num mono" style="font-size:10px;">${w.col}×${w.row}</span>
+      </div>
+      <div class="gallery-desc">${esc(w.desc)}</div>
+      <div class="kv-row">
+        <span class="badge-chip" style="font-size:10px;">${esc(w.category)}</span>
+        <button class="btn btn-xs primary" data-gadd="${esc(w.id)}">+ Add to ${esc(currentPage().label)}</button>
+      </div>
+    </div>`).join('') || emptyState('No matching widgets.');
+
+  gridHost.querySelectorAll('[data-gadd]').forEach((b) => {
+    b.onclick = () => {
+      const def = WIDGET_CATALOG.find((x) => x.id === b.dataset.gadd);
+      if (!def) return;
+      currentPage().tiles.push({ id: `t-${Date.now().toString(36)}`, widget: def.id, col: def.col || 4, row: def.row || 2 });
+      saveLayout();
+      renderGrid();
+      toast(`Added ${def.name} to ${currentPage().label}`);
+      galleryOverlay.classList.add('hidden');
+    };
+  });
+}
+
+function openGallery() {
+  renderGallery();
+  galleryOverlay.classList.remove('hidden');
+}
+
+document.getElementById('btnAppGallery').onclick = openGallery;
+document.getElementById('btnCloseGallery').onclick = () => galleryOverlay.classList.add('hidden');
+galleryOverlay.addEventListener('click', (e) => { if (e.target === galleryOverlay) galleryOverlay.classList.add('hidden'); });
+document.getElementById('gallerySearch').oninput = (e) => { state.gallerySearch = e.target.value; renderGallery(); };
+
+/* ---------------- Full-screen Ambient Art ---------------- */
+
+const ambientOverlay = document.getElementById('ambientFullscreenOverlay');
+function renderAmbientHud() {
+  const host = document.getElementById('ambientHudScenes');
+  host.innerHTML = AMBIENT_SCENES.map((sc) => `<button class="btn btn-xs ${ambientArt.scene === sc.id ? 'active' : ''}" data-afull-scene="${sc.id}">${sc.label}</button>`).join('');
+  host.querySelectorAll('[data-afull-scene]').forEach((b) => {
+    b.onclick = () => { ambientArt.setScene(b.dataset.afullScene); renderAmbientHud(); };
+  });
+}
+function openAmbientFullscreen() {
+  renderAmbientHud();
+  ambientOverlay.classList.remove('hidden');
+}
+document.getElementById('btnExitAmbient').onclick = () => ambientOverlay.classList.add('hidden');
+
+/* ---------------- Shared actions ---------------- */
 
 async function downloadHealthReport() {
   const html = await api('POST', '/api/health/report', { format: 'html' });
@@ -613,6 +770,10 @@ async function dockSonora() {
 function ingestSnapshot(data) {
   state.snapshot = data;
   state.history = data.history || [];
+  if (!state.layoutLoadedFromServer && validPages(data.uiState?.gridPages)) {
+    state.pages = data.uiState.gridPages;
+    state.layoutLoadedFromServer = true;
+  }
   applyTheme(data.uiState?.theme, data.uiState?.customTheme);
   applyLayoutClass(data.uiState?.layoutMode);
   renderHeaderMeta();
@@ -625,7 +786,8 @@ async function refreshStatus() {
   ingestSnapshot(await api('GET', '/api/status'));
 }
 
-// Header controls
+/* ---------------- Header & Edit Toolbar ---------------- */
+
 document.getElementById('presetSelect').onchange = run(async (e) => {
   const res = await api('POST', '/api/presets/apply', { name: e.target.value, source: 'manual' });
   if (res.preset.defaultPage && state.pages.some((p) => p.id === res.preset.defaultPage)) state.activePage = res.preset.defaultPage;
@@ -652,18 +814,56 @@ document.getElementById('btnBlank').onclick = run(async () => {
   await api('POST', '/api/hardware/power', { action: isOn ? 'blank' : 'unblank' });
   await refreshStatus();
 });
-document.getElementById('btnEditGrid').onclick = (e) => {
-  state.editMode = !state.editMode;
-  e.currentTarget.classList.toggle('active', state.editMode);
+
+const editToolbar = document.getElementById('editToolbar');
+function setEditMode(on) {
+  state.editMode = Boolean(on);
+  document.getElementById('btnEditGrid').classList.toggle('active', state.editMode);
+  editToolbar.classList.toggle('hidden', !state.editMode);
   renderGrid();
-};
-document.getElementById('btnResetLayout')?.addEventListener('click', () => {
-  state.pages = structuredClone(DEFAULT_GRID_PAGES);
+}
+document.getElementById('btnEditGrid').onclick = () => setEditMode(!state.editMode);
+document.getElementById('btnEditDone').onclick = () => setEditMode(false);
+document.getElementById('btnEditAddWidget').onclick = openGallery;
+document.getElementById('btnAddPage').onclick = () => {
+  const id = `page-${Date.now().toString(36)}`;
+  state.pages.push({ id, label: `Page ${state.pages.length + 1}`, icon: '◆', tiles: [] });
+  state.activePage = id;
   saveLayout();
   renderRail();
+  renderHeaderMeta();
+  renderGrid();
+};
+document.getElementById('btnRenamePage').onclick = () => {
+  const page = currentPage();
+  const name = prompt('Page name:', page.label);
+  if (name && name.trim()) {
+    page.label = name.trim().slice(0, 16);
+    saveLayout();
+    renderRail();
+    renderHeaderMeta();
+  }
+};
+document.getElementById('btnDeletePage').onclick = () => {
+  if (state.pages.length <= 1) return toast('Keep at least one page');
+  if (!confirm(`Delete page "${currentPage().label}"?`)) return;
+  state.pages = state.pages.filter((p) => p.id !== state.activePage);
+  state.activePage = state.pages[0].id;
+  saveLayout();
+  renderRail();
+  renderHeaderMeta();
+  renderGrid();
+};
+document.getElementById('btnResetLayout').onclick = () => {
+  if (!confirm('Reset all pages and tiles back to defaults?')) return;
+  state.pages = structuredClone(DEFAULT_GRID_PAGES);
+  state.activePage = state.pages[0].id;
+  saveLayout();
+  renderRail();
+  renderHeaderMeta();
   renderGrid();
   toast('Layout reset');
-});
+};
 
 // Cleaning mode: blocks touches so you can wipe the screen (hold 2 s to exit)
 const lockOverlay = document.getElementById('touchLockOverlay');
@@ -689,7 +889,8 @@ unlockBtn.onpointerdown = startHold;
 unlockBtn.onpointerup = endHold;
 unlockBtn.onpointerleave = endHold;
 
-// Live WebSocket feed
+/* ---------------- Live WebSocket feed (surgical partial updates) ---------------- */
+
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -710,12 +911,25 @@ function connectWs() {
         });
         if (state.history.length > 120) state.history.shift();
         renderHeaderMeta();
-        renderGridIfIdle();
+        renderTilesInSet(TELEMETRY_WIDGETS);
         refreshArtwork();
+      } else if (msg.type === 'desk') {
+        if (!state.snapshot) return;
+        state.snapshot.desk = msg.data;
+        renderTilesInSet(DESK_SYNC_WIDGETS);
       } else if (msg.type === 'obs') {
         if (!state.snapshot) return;
         state.snapshot.obs = msg.data;
-        renderGridIfIdle();
+        renderTile('obs-controller');
+      } else if (msg.type === 'uiState') {
+        if (!state.snapshot) return;
+        const prevPages = JSON.stringify(state.pages);
+        state.snapshot.uiState = msg.data;
+        if (validPages(msg.data?.gridPages) && JSON.stringify(msg.data.gridPages) !== prevPages && !state.editMode) {
+          state.pages = msg.data.gridPages;
+          renderRail();
+          renderGrid();
+        }
       } else if (msg.type === 'alert') {
         toast(`⚠ ${msg.data?.label || 'Health alert'}${msg.data?.value ? `: ${msg.data.value}` : ''}`);
       } else if (['preset', 'hardware', 'macros', 'geometry', 'sonora'].includes(msg.type)) {
@@ -726,12 +940,20 @@ function connectWs() {
   ws.onclose = () => setTimeout(connectWs, 2000);
 }
 
-// Clock + timer
+/* ---------------- Clocks, timers & animation loop ---------------- */
+
 setInterval(() => {
   const now = new Date();
-  document.getElementById('clockPill').textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const big = document.querySelector('[data-clock-big]');
-  if (big) big.textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  document.getElementById('clockPill').textContent = timeStr;
+  const ambClock = document.getElementById('ambientHudClock');
+  if (ambClock) ambClock.textContent = timeStr;
+  tickDeskWidgets({
+    api,
+    setDesk: (snap) => { if (state.snapshot) state.snapshot.desk = snap; },
+    toast,
+    renderTile,
+  });
   if (state.timerRunning && state.timerSec > 0) {
     state.timerSec -= 1;
     const d = document.querySelector('[data-timer-display]');
@@ -739,20 +961,28 @@ setInterval(() => {
     if (state.timerSec === 0) {
       state.timerRunning = false;
       toast('⏰ Focus session done');
-      renderGrid();
+      renderTile('focus-notes');
     }
   }
 }, 1000);
 
-// Weather / calendar / Home Assistant refresh in the background on the server; pick up changes periodically.
-setInterval(() => { if (!interacting) refreshStatus().catch(() => {}); }, 30000);
+// Weather / calendar / AQI / feeds refresh in the background on the server
+setInterval(() => { if (!interacting && !state.editMode) refreshStatus().catch(() => {}); }, 30000);
 
 function animLoop(now) {
+  const nowSec = now / 1000;
   const c = document.getElementById('passiveVizCanvas');
   if (c) {
     const cs = getComputedStyle(document.body);
-    drawPassiveAudioViz(c, state.vizMode, now / 1000, 0.35, cs.getPropertyValue('--accent').trim() || '#f59e0b', cs.getPropertyValue('--accent-2').trim() || '#38bdf8');
+    drawPassiveAudioViz(c, state.vizMode, nowSec, 0.35, cs.getPropertyValue('--accent').trim() || '#f59e0b', cs.getPropertyValue('--accent-2').trim() || '#38bdf8');
   }
+  drawDeskCanvases(nowSec, {
+    onBreakerEnd: (score) => {
+      api('POST', '/api/desk/scores', { game: 'breaker', score })
+        .then((snap) => { if (state.snapshot) state.snapshot.desk = snap; })
+        .catch(() => {});
+    },
+  });
   requestAnimationFrame(animLoop);
 }
 requestAnimationFrame(animLoop);
@@ -761,5 +991,5 @@ if (window.xeneonShell?.onToggleTouchLock) {
   window.xeneonShell.onToggleTouchLock(() => lockOverlay.classList.toggle('hidden'));
 }
 
-loadLayout();
+loadLayoutLocal();
 refreshStatus().then(connectWs).catch((e) => { toast(e.message); connectWs(); });

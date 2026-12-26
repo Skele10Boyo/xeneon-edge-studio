@@ -84,7 +84,7 @@ export async function fetchOpenMeteoWeather(lat = 47.6062, lon = -122.3321, unit
   const metric = units === 'metric';
   const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lon)}`
     + '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m'
-    + '&daily=temperature_2m_max,temperature_2m_min,weather_code,precipitation_probability_max&forecast_days=3&timezone=auto'
+    + '&daily=temperature_2m_max,temperature_2m_min,weather_code,precipitation_probability_max,sunrise,sunset,uv_index_max&forecast_days=3&timezone=auto'
     + `&temperature_unit=${metric ? 'celsius' : 'fahrenheit'}&wind_speed_unit=${metric ? 'kmh' : 'mph'}`;
   const res = await fetchImpl(url, { signal: AbortSignal.timeout(4000) });
   if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
@@ -98,6 +98,9 @@ export async function fetchOpenMeteoWeather(lat = 47.6062, lon = -122.3321, unit
     code: d.weather_code?.[i] ?? 0,
     label: describeWeatherCode(d.weather_code?.[i]),
     rainPct: d.precipitation_probability_max?.[i] ?? null,
+    sunrise: d.sunrise?.[i] || null,
+    sunset: d.sunset?.[i] || null,
+    uvMax: d.uv_index_max?.[i] ?? null,
   }));
   return {
     temp: Math.round(c.temperature_2m),
@@ -109,6 +112,9 @@ export async function fetchOpenMeteoWeather(lat = 47.6062, lon = -122.3321, unit
     units: metric ? 'metric' : 'imperial',
     tempUnit: metric ? '°C' : '°F',
     windUnit: metric ? 'km/h' : 'mph',
+    sunrise: daily[0]?.sunrise || null,
+    sunset: daily[0]?.sunset || null,
+    uvMax: daily[0]?.uvMax ?? null,
     daily,
     fetchedAt: new Date().toISOString(),
   };

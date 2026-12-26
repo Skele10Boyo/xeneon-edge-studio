@@ -336,6 +336,13 @@ export class PlatformBridge {
     }
   }
 
+  async setClipboardText(text) {
+    const str = String(text ?? '').slice(0, 16000);
+    if (this.nativeHost) return this._rpc('clipboard_set', { text: str });
+    this._lastClipboard = str;
+    return { ok: true, length: str.length, emulated: true };
+  }
+
   /** Fills gaps in the PowerShell snapshot with Node-side math (per-core load, rates, per-process CPU%). */
   _normalizeWinTelemetry(raw = {}) {
     const now = Date.now();

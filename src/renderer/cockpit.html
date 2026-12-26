@@ -12,11 +12,11 @@
       <div class="brand-mark" title="Edge Studio">ES</div>
       <div id="railPages"></div>
       <div class="rail-spacer"></div>
-      <button class="rail-btn" id="btnEditGrid" title="Rearrange tiles">
-        <span class="ico">✎</span><span>Edit</span>
+      <button class="rail-btn" id="btnAppGallery" title="Browse all widgets and apps">
+        <span class="ico">✦</span><span>Apps</span>
       </button>
-      <button class="rail-btn" id="btnResetLayout" title="Reset tile layout">
-        <span class="ico">↺</span><span>Reset</span>
+      <button class="rail-btn" id="btnEditGrid" title="Rearrange, resize, or customize tiles">
+        <span class="ico">✎</span><span>Edit</span>
       </button>
       <button class="rail-btn" id="btnTouchLock" title="Cleaning mode (ignores touches)">
         <span class="ico">🧽</span><span>Clean</span>
@@ -51,7 +51,44 @@
         </div>
       </header>
 
+      <div id="editToolbar" class="edit-toolbar hidden">
+        <span class="sub-num" style="color:var(--accent);font-weight:700;">Edit layout</span>
+        <button class="btn btn-xs primary" id="btnEditAddWidget">+ Add widget</button>
+        <button class="btn btn-xs" id="btnAddPage">+ New page</button>
+        <button class="btn btn-xs" id="btnRenamePage">Rename page</button>
+        <button class="btn btn-xs danger" id="btnDeletePage">Delete page</button>
+        <span style="flex:1;"></span>
+        <button class="btn btn-xs" id="btnResetLayout">Reset layout</button>
+        <button class="btn btn-xs primary" id="btnEditDone">Done</button>
+      </div>
+
       <main class="strip-grid" id="stripGrid"></main>
+    </div>
+  </div>
+
+  <!-- App & Widget Gallery Modal -->
+  <div id="appGalleryOverlay" class="modal-overlay hidden" role="dialog" aria-label="Widget gallery">
+    <div class="gallery-sheet">
+      <div class="gallery-hdr">
+        <div>
+          <strong style="font-size:17px;">Widgets &amp; Apps</strong>
+          <span class="sub-num" id="galleryCount" style="margin-left:8px;"></span>
+        </div>
+        <input class="input-sm" id="gallerySearch" placeholder="Search widgets…" style="width:240px;">
+        <button class="btn" id="btnCloseGallery">Close</button>
+      </div>
+      <div class="gallery-cats" id="galleryCats"></div>
+      <div class="gallery-grid" id="galleryGrid"></div>
+    </div>
+  </div>
+
+  <!-- Full-screen interactive ambient takeover -->
+  <div id="ambientFullscreenOverlay" class="ambient-full-overlay hidden">
+    <canvas id="ambientFullscreenCanvas"></canvas>
+    <div class="ambient-hud-clock mono" id="ambientHudClock">--:--</div>
+    <div class="ambient-hud-bar">
+      <div id="ambientHudScenes" style="display:flex;gap:6px;"></div>
+      <button class="btn primary" id="btnExitAmbient">Exit</button>
     </div>
   </div>
 

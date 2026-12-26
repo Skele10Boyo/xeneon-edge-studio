@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createXeneonServer } from '../src/server/api-server.mjs';
@@ -73,7 +74,6 @@ async function capturePage(browserWsUrl, url, width, height, outPath, actions = 
   return { consoleErrors, pageErrors };
 }
 
-import os from 'node:os';
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'xeneon-ui-verify-'));
 const srv = await createXeneonServer({ port: 0, host: '127.0.0.1', dataDir: TMP_DATA, forceVirtual: true, keySpacingMs: 0, pollIntervalMs: 1200, backgroundJobs: false });
 const chrome = spawn('/usr/bin/google-chrome', [
@@ -88,25 +88,45 @@ const chrome = spawn('/usr/bin/google-chrome', [
 try {
   const wsUrl = await waitForDevTools(chrome);
   const c1 = await capturePage(wsUrl, `${srv.url}/cockpit`, 2560, 720, path.join(OUT_DIR, 'cockpit-system.png'));
-  const c2 = await capturePage(wsUrl, `${srv.url}/cockpit`, 2560, 720, path.join(OUT_DIR, 'cockpit-audio-sonora.png'), [
+  const c2 = await capturePage(wsUrl, `${srv.url}/cockpit`, 2560, 720, path.join(OUT_DIR, 'cockpit-desk.png'), [
+    `document.querySelector('button[data-page="productivity"]')?.click()`,
+  ]);
+  const c3 = await capturePage(wsUrl, `${srv.url}/cockpit`, 2560, 720, path.join(OUT_DIR, 'cockpit-planner.png'), [
+    `document.querySelector('button[data-page="planner"]')?.click()`,
+  ]);
+  const c4 = await capturePage(wsUrl, `${srv.url}/cockpit`, 2560, 720, path.join(OUT_DIR, 'cockpit-lounge.png'), [
+    `document.querySelector('button[data-page="lounge"]')?.click()`,
+  ]);
+  const c5 = await capturePage(wsUrl, `${srv.url}/cockpit`, 2560, 720, path.join(OUT_DIR, 'cockpit-gallery.png'), [
+    `document.getElementById('btnAppGallery')?.click()`,
+  ]);
+  const c6 = await capturePage(wsUrl, `${srv.url}/cockpit`, 2560, 720, path.join(OUT_DIR, 'cockpit-audio-sonora.png'), [
     `document.querySelector('button[data-page="audio"]')?.click()`,
     `document.getElementById('btnThemeCycle')?.click(); document.getElementById('btnThemeCycle')?.click()`,
   ]);
-  const c3 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1000, path.join(OUT_DIR, 'control-center.png'));
-  const c4 = await capturePage(wsUrl, `${srv.url}/cockpit`, 2560, 720, path.join(OUT_DIR, 'cockpit-desk.png'), [
-    `document.querySelector('button[data-page="productivity"]')?.click()`,
+  const c7 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1000, path.join(OUT_DIR, 'control-center.png'));
+  const c8 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1300, path.join(OUT_DIR, 'control-widgets.png'), [
+    `document.querySelector('[data-tab="widgets"]')?.click(); window.scrollTo(0, 320)`,
   ]);
-  const c5 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1400, path.join(OUT_DIR, 'control-settings.png'), [
-    `document.querySelector('[data-tab="settings"]')?.click(); window.scrollTo(0, 420)`,
-  ]);
-  const c6 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1400, path.join(OUT_DIR, 'control-deck.png'), [
+  const c9 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1400, path.join(OUT_DIR, 'control-deck.png'), [
     `document.querySelector('[data-tab="deck"]')?.click(); window.scrollTo(0, 420)`,
   ]);
-  const c7 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1100, path.join(OUT_DIR, 'control-schedule.png'), [
-    `document.querySelector('[data-tab="schedule"]')?.click(); window.scrollTo(0, 420)`,
+  const c10 = await capturePage(wsUrl, `${srv.url}/control`, 1600, 1400, path.join(OUT_DIR, 'control-settings.png'), [
+    `document.querySelector('[data-tab="settings"]')?.click(); window.scrollTo(0, 420)`,
   ]);
 
-  const results = { 'cockpit-system.png': c1, 'cockpit-audio-sonora.png': c2, 'control-center.png': c3, 'cockpit-desk.png': c4, 'control-settings.png': c5, 'control-deck.png': c6, 'control-schedule.png': c7 };
+  const results = {
+    'cockpit-system.png': c1,
+    'cockpit-desk.png': c2,
+    'cockpit-planner.png': c3,
+    'cockpit-lounge.png': c4,
+    'cockpit-gallery.png': c5,
+    'cockpit-audio-sonora.png': c6,
+    'control-center.png': c7,
+    'control-widgets.png': c8,
+    'control-deck.png': c9,
+    'control-settings.png': c10,
+  };
   const totalErrs = Object.values(results).flatMap((r) => [...r.consoleErrors, ...r.pageErrors]);
   console.log('UI Verification Results:');
   for (const [name, r] of Object.entries(results)) console.log(`  ${name.padEnd(26)} ${r.consoleErrors.length} console err, ${r.pageErrors.length} page err`);

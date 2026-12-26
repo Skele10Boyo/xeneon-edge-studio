@@ -14,6 +14,7 @@ import { CustomWidgetLoader } from '../core/custom-widget-loader.mjs';
 import { NetworkProbe, DEFAULT_PROBE_TARGETS } from '../core/net-probe.mjs';
 import { Scheduler } from '../core/scheduler.mjs';
 import { AutostartManager } from '../core/autostart.mjs';
+import { DeskAppsManager } from '../core/desk-apps.mjs';
 import {
   fetchOpenMeteoWeather,
   geocodeCity,
@@ -130,6 +131,7 @@ export async function createXeneonServer(opts = {}) {
   const health = new HealthMonitor({ dataDir });
   const customWidgets = new CustomWidgetLoader({ dataDir });
   const autostart = opts.autostart || new AutostartManager();
+  const deskApps = new DeskAppsManager({ dataDir });
 
   // Seed one sample custom widget (shows how the iCUE-compatible widget API works)
   if (customWidgets.listWidgets().length === 0) {
@@ -198,6 +200,7 @@ export async function createXeneonServer(opts = {}) {
     } catch (e) {
       runtime.weatherError = e.message;
     }
+    await deskApps.refreshAirQuality(integ().weatherLat, integ().weatherLon).catch(() => {});
     return uiState.weatherCache;
   }
 
@@ -339,6 +342,7 @@ export async function createXeneonServer(opts = {}) {
       macros: macros.getPages(),
       customWidgets: customWidgets.listWidgets(),
       schedule: scheduler.list(),
+      desk: deskApps.getSnapshot(),
       integrationStatus: integrationStatus(),
       uiState: publicUiState(),
       schema: { readable: READABLE_SETTINGS, menuOnly: MENU_ONLY_SETTINGS },
@@ -738,6 +742,69 @@ export async function createXeneonServer(opts = {}) {
             return sendJson(res, 400, { ok: false, error: 'Unknown test type' });
           }
 
+          case 'GET /api/desk':
+            return sendJson(res, 200, { ok: true, data: deskApps.getSnapshot() });
+
+          case 'POST /api/desk/todos': {
+            const body = await readBody(req);
+            const snap = deskApps.mutateTodos(body);
+            broadcast({ type: 'desk', data: snap });
+            return sendJson(res, 200, { ok: true, data: snap });
+          }
+
+          case 'POST /api/desk/habits': {
+            const body = await readBody(req);
+            const snap = deskApps.mutateHabits(body);
+            broadcast({ type: 'desk', data: snap });
+            return sendJson(res, 200, { ok: true, data: snap });
+          }
+
+          case 'POST /api/desk/snippets': {
+            const body = await readBody(req);
+            const snap = deskApps.mutateSnippets(body);
+            broadcast({ type: 'desk', data: snap });
+            return sendJson(res, 200, { ok: true, data: snap });
+          }
+
+          case 'POST /api/desk/counters': {
+            const body = await readBody(req);
+            const snap = deskApps.mutateCounters(body);
+            broadcast({ type: 'desk', data: snap });
+            return sendJson(res, 200, { ok: true, data: snap });
+          }
+
+          case 'POST /api/desk/events': {
+            const body = await readBody(req);
+            const snap = deskApps.mutateEvents(body);
+            broadcast({ type: 'desk', data: snap });
+            return sendJson(res, 200, { ok: true, data: snap });
+          }
+
+          case 'POST /api/desk/scores': {
+            const body = await readBody(req);
+            const snap = deskApps.recordScore(body);
+            broadcast({ type: 'desk', data: snap });
+            return sendJson(res, 200, { ok: true, data: snap });
+          }
+
+          case 'POST /api/desk/feeds': {
+            const body = await readBody(req);
+            if (body.activeTab !== undefined || body.customRssUrl !== undefined) {
+              deskApps.updateFeedConfig(body);
+            }
+            if (body.refresh || body.customRssUrl !== undefined) {
+              await deskApps.refreshFeeds(body.only);
+            }
+            const snap = deskApps.getSnapshot();
+            broadcast({ type: 'desk', data: snap });
+            return sendJson(res, 200, { ok: true, data: snap });
+          }
+
+          case 'POST /api/desk/clipboard': {
+            const body = await readBody(req);
+            return sendJson(res, 200, { ok: true, data: await bridge.setClipboardText(body.text) });
+          }
+
           default:
             break;
         }
@@ -840,6 +907,8 @@ export async function createXeneonServer(opts = {}) {
     every(10 * 60 * 1000, refreshCalendar);
     refreshHomeAssistant().catch(() => {});
     every(10000, refreshHomeAssistant);
+    deskApps.refreshFeeds().catch(() => {});
+    every(15 * 60 * 1000, () => deskApps.refreshFeeds());
     scheduler.start();
     if (integ().obsEnabled) obs.configure({ enabled: true });
   }
@@ -853,7 +922,7 @@ export async function createXeneonServer(opts = {}) {
     url: `http://${host}:${actualPort}`,
     httpServer,
     ws,
-    services: { bridge, hw, sonora, presets, health, obs, macros, customWidgets, netProbe, scheduler, autostart },
+    services: { bridge, hw, sonora, presets, health, obs, macros, customWidgets, netProbe, scheduler, autostart, deskApps },
     async close() {
       clearInterval(pollTimer);
       for (const t of timers) clearInterval(t);

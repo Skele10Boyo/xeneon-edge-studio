@@ -1,3 +1,5 @@
+import { WIDGET_CATALOG, WIDGET_CATEGORIES, DEFAULT_GRID_PAGES, DECK_TEMPLATES } from './widgets.mjs';
+
 const state = {
   tab: 'display',
   snapshot: null,
@@ -6,6 +8,7 @@ const state = {
   deckDraft: null,
   deckPageIdx: 0,
   scheduleDraft: null,
+  galleryCategory: 'All',
   dirty: false,
 };
 
@@ -335,7 +338,11 @@ function tabDeck(host) {
       </div>
       <div class="form-grid">
         <label class="af"><span>Page name</span><input id="deckPageName" value="${esc(page.name)}"></label>
-        <div style="display:flex;gap:6px;align-items:end;">${pages.length > 1 ? '<button class="btn danger" id="deckDelPage">Delete page</button>' : ''}</div>
+        <div style="display:flex;gap:6px;align-items:end;flex-wrap:wrap;">
+          <select id="deckTplSel" class="select-sm">${DECK_TEMPLATES.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}</select>
+          <button class="btn" id="deckAddTpl">+ Template page</button>
+          ${pages.length > 1 ? '<button class="btn danger" id="deckDelPage">Delete page</button>' : ''}
+        </div>
       </div>
       <div class="key-list">
         ${page.tiles.map((k, i) => `<div class="key-row" data-row="${i}">
@@ -371,6 +378,15 @@ function tabDeck(host) {
   bindActionTypeChange(host, (row, type) => { syncFromDom(); page.tiles[Number(row.dataset.row)].action = { type }; tabDeck(host); });
   $$('[data-deck-page]', host).forEach((b) => { b.onclick = () => { syncFromDom(); state.deckPageIdx = Number(b.dataset.deckPage); tabDeck(host); }; });
   $('#deckAddPage').onclick = () => { syncFromDom(); pages.push({ id: `page-${Date.now().toString(36)}`, name: `Page ${pages.length + 1}`, tiles: [] }); state.deckPageIdx = pages.length - 1; tabDeck(host); };
+  $('#deckAddTpl').onclick = () => {
+    syncFromDom();
+    const tpl = DECK_TEMPLATES.find((t) => t.id === $('#deckTplSel').value);
+    if (!tpl) return;
+    pages.push({ id: `${tpl.id}-${Date.now().toString(36)}`, name: tpl.name, tiles: tpl.tiles.map((t, j) => ({ ...structuredClone(t), id: `k-${Date.now().toString(36)}-${j}` })) });
+    state.deckPageIdx = pages.length - 1;
+    toast(`Added "${tpl.name}" page — click Save deck to keep`);
+    tabDeck(host);
+  };
   $('#deckDelPage')?.addEventListener('click', () => { if (confirm('Delete this page?')) { pages.splice(state.deckPageIdx, 1); state.deckPageIdx = 0; tabDeck(host); } });
   $('#deckAddKey').onclick = () => { syncFromDom(); page.tiles.push({ label: 'New key', icon: '★', color: '#38bdf8', action: { type: 'system', command: 'calculator' } }); tabDeck(host); };
   $$('[data-key-del]', host).forEach((b) => { b.onclick = () => { syncFromDom(); page.tiles.splice(Number(b.dataset.keyDel), 1); tabDeck(host); }; });
@@ -450,22 +466,74 @@ function tabSchedule(host) {
 
 function tabWidgets(host) {
   const s = state.snapshot;
-  host.innerHTML = `<div class="cc-grid">
+  const pages = Array.isArray(s.uiState?.gridPages) && s.uiState.gridPages.length
+    ? structuredClone(s.uiState.gridPages)
+    : structuredClone(DEFAULT_GRID_PAGES);
+  const allCats = ['All', ...WIDGET_CATEGORIES];
+  const filtered = state.galleryCategory === 'All'
+    ? WIDGET_CATALOG
+    : WIDGET_CATALOG.filter((w) => w.category === state.galleryCategory);
+
+  host.innerHTML = `
     <div class="cc-card">
-      <h3>Your custom widgets</h3>
-      ${s.customWidgets.map((w) => `<div class="kv-row"><span><strong>${esc(w.name)}</strong> <span class="badge-chip">${w.type === 'icuewidget' ? 'iCUE widget' : 'HTML'}</span></span><button class="btn danger" data-del-w="${esc(w.id)}">Delete</button></div>`).join('') || '<div class="sub-num">None yet.</div>'}
-      <div class="sub-num">Custom widgets appear in the "Custom Widget" tile. They run sandboxed and receive live PC stats.</div>
+      <div class="kv-row" style="flex-wrap:wrap;gap:8px;">
+        <h3>Built-in widgets &amp; apps (${WIDGET_CATALOG.length})</h3>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span class="sub-num">Add to page:</span>
+          <select id="ccTargetPage" class="select-sm">${pages.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}</select>
+        </div>
+      </div>
+      <div class="chip-bar">
+        ${allCats.map((c) => `<button class="btn btn-xs ${state.galleryCategory === c ? 'active' : ''}" data-cc-cat="${esc(c)}">${esc(c)}</button>`).join('')}
+      </div>
+      <div class="cc-gallery-grid">
+        ${filtered.map((w) => `
+          <div class="cc-gallery-card">
+            <div class="kv-row">
+              <strong>${esc(w.icon)} ${esc(w.name)}</strong>
+              <span class="sub-num mono" style="font-size:10px;">${w.col}×${w.row}</span>
+            </div>
+            <div class="sub-num" style="font-size:12px;line-height:1.4;flex:1;">${esc(w.desc)}</div>
+            <div class="kv-row">
+              <span class="badge-chip" style="font-size:10px;">${esc(w.category)}</span>
+              <button class="btn btn-xs primary" data-cc-addw="${esc(w.id)}">+ Add</button>
+            </div>
+          </div>`).join('')}
+      </div>
     </div>
-    <div class="cc-card">
-      <h3>Add a widget</h3>
-      <label class="af"><span>Name</span><input id="cwName" placeholder="e.g. GPU badge"></label>
-      <label class="af"><span>Type</span><select id="cwType"><option value="native">HTML widget</option><option value="icuewidget">iCUE widget (compatibility mode)</option></select></label>
-      <label class="af"><span>Load from file (.html / .icuewidget)</span><input type="file" id="cwFile" accept=".html,.htm,.icuewidget,text/html"></label>
-      <label class="af"><span>HTML</span><textarea class="input-sm" id="cwHtml" rows="4" placeholder="<div id='v'>…</div>"></textarea></label>
-      <label class="af"><span>JavaScript</span><textarea class="input-sm" id="cwJs" rows="4" placeholder="window.addEventListener('message', e => { if (e.data.type === 'xeneon-telemetry') document.getElementById('v').textContent = Math.round(e.data.payload.cpu.loadPct) + '%'; })"></textarea></label>
-      <button class="btn primary" id="btnSaveCw">Save widget</button>
-    </div>
-  </div>`;
+    <div class="cc-grid">
+      <div class="cc-card">
+        <h3>Your custom widgets</h3>
+        ${s.customWidgets.map((w) => `<div class="kv-row"><span><strong>${esc(w.name)}</strong> <span class="badge-chip">${w.type === 'icuewidget' ? 'iCUE widget' : 'HTML'}</span></span><button class="btn danger" data-del-w="${esc(w.id)}">Delete</button></div>`).join('') || '<div class="sub-num">None yet.</div>'}
+        <div class="sub-num">Custom widgets appear in the "Custom Widget" tile. They run sandboxed and receive live PC stats.</div>
+      </div>
+      <div class="cc-card">
+        <h3>Add a custom widget</h3>
+        <label class="af"><span>Name</span><input id="cwName" placeholder="e.g. GPU badge"></label>
+        <label class="af"><span>Type</span><select id="cwType"><option value="native">HTML widget</option><option value="icuewidget">iCUE widget (compatibility mode)</option></select></label>
+        <label class="af"><span>Load from file (.html / .icuewidget)</span><input type="file" id="cwFile" accept=".html,.htm,.icuewidget,text/html"></label>
+        <label class="af"><span>HTML</span><textarea class="input-sm" id="cwHtml" rows="4" placeholder="<div id='v'>…</div>"></textarea></label>
+        <label class="af"><span>JavaScript</span><textarea class="input-sm" id="cwJs" rows="4" placeholder="window.addEventListener('message', e => { if (e.data.type === 'xeneon-telemetry') document.getElementById('v').textContent = Math.round(e.data.payload.cpu.loadPct) + '%'; })"></textarea></label>
+        <button class="btn primary" id="btnSaveCw">Save widget</button>
+      </div>
+    </div>`;
+
+  $$('[data-cc-cat]', host).forEach((b) => { b.onclick = () => { state.galleryCategory = b.dataset.ccCat; tabWidgets(host); }; });
+  $$('[data-cc-addw]', host).forEach((b) => {
+    b.onclick = run(async () => {
+      const def = WIDGET_CATALOG.find((x) => x.id === b.dataset.ccAddw);
+      const targetId = $('#ccTargetPage').value;
+      const targetPage = pages.find((p) => p.id === targetId) || pages[0];
+      if (!def || !targetPage) return;
+      targetPage.tiles.push({ id: `t-${Date.now().toString(36)}`, widget: def.id, col: def.col || 4, row: def.row || 2 });
+      const ui = await api('POST', '/api/ui-state', { gridPages: pages });
+      state.snapshot.uiState = ui;
+      toast(`Added ${def.name} to ${targetPage.label}`);
+      const fr = document.getElementById('cockpitPreview');
+      if (fr) fr.contentWindow?.location?.reload();
+    });
+  });
+
   $('#cwFile').onchange = run(async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
@@ -514,10 +582,13 @@ function tabSettings(host) {
     </div>
 
     <div class="cc-card">
-      <h3>Calendar</h3>
+      <h3>Calendar &amp; Feeds</h3>
       <label class="af"><span>ICS / iCal link</span><input id="icsUrl" value="${esc(i.icsUrl)}" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics"></label>
       <div class="sub-num">Google: Settings → your calendar → "Secret address in iCal format". Outlook: Settings → Shared calendars → Publish → ICS.</div>
-      <button class="btn" id="calRefresh">Refresh now</button>
+      <button class="btn" id="calRefresh">Refresh calendar</button>
+      <h4>Custom RSS / Atom feed</h4>
+      <label class="af"><span>Feed URL (used by Steam Deals &amp; Tech News widget)</span><input id="rssFeedUrl" value="${esc(state.snapshot.desk?.feedConfig?.customRssUrl || '')}" placeholder="https://example.com/feed.xml"></label>
+      <div class="sub-num">Steam Deals and Hacker News work automatically without any URL.</div>
     </div>
 
     <div class="cc-card">
@@ -537,6 +608,7 @@ function tabSettings(host) {
         <label class="af"><span>Password</span><input id="obsPass" type="password" autocomplete="off" placeholder="${i.obsPasswordSet ? 'Saved — leave blank to keep' : 'from OBS'}"></label>
       </div>
       <div class="sub-num">In OBS: Tools → WebSocket Server Settings → Enable, then copy the password. ${status.obs?.error ? `⚠ ${esc(status.obs.error)}` : ''}</div>
+      <div class="sub-num">Tip: Counters write plain-text files into <code>.xeneon-data/counters/</code> so OBS Text (GDI+) sources update live.</div>
     </div>
 
     <div class="cc-card">
@@ -592,6 +664,11 @@ xeneon-ctl health report --format html</pre>
   };
   const save = async (quiet) => {
     state.settings = await api('POST', '/api/settings', collect());
+    const rssVal = $('#rssFeedUrl').value.trim();
+    const prevRss = state.snapshot.desk?.feedConfig?.customRssUrl || '';
+    if (rssVal !== prevRss) {
+      state.snapshot.desk = await api('POST', '/api/desk/feeds', { customRssUrl: rssVal, refresh: Boolean(rssVal), only: 'rss' });
+    }
     if (!quiet) toast('Settings saved');
   };
   $('#saveSettings').onclick = run(async () => { await save(); tabSettings(host); });

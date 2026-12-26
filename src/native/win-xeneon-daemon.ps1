@@ -1034,6 +1034,7 @@ function Invoke-RpcMethod([string]$Method, $Params) {
     'telemetry_snapshot' { return Get-TelemetrySnapshot }
     'media_now_playing' { return Get-NowPlaying }
     'media_artwork' { return Get-NowPlayingArtwork }
+    'clipboard_set' { Set-Clipboard -Value ([string]$Params.text); return @{ ok = $true } }
     default { throw "Unknown RPC method: $Method" }
   }
 }
