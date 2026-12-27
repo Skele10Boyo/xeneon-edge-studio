@@ -37,6 +37,19 @@ export const DEFAULT_GRID_PAGES = [
     ],
   },
   {
+    id: 'glance',
+    label: 'Glance',
+    icon: '◎',
+    tiles: [
+      { id: 'h-photo', widget: 'photo-frame', col: 6, row: 2 },
+      { id: 'h-break', widget: 'break-buddy', col: 3, row: 2 },
+      { id: 'h-clock', widget: 'big-clock', col: 3, row: 2 },
+      { id: 'h-count', widget: 'countdowns', col: 4, row: 1 },
+      { id: 'h-market', widget: 'market-ticker', col: 4, row: 1 },
+      { id: 'h-weather', widget: 'world-weather', col: 4, row: 1 },
+    ],
+  },
+  {
     id: 'planner',
     label: 'World',
     icon: '🌐',
@@ -116,7 +129,7 @@ export const WIDGET_CATALOG = [
   { id: 'soundpad-ambient', name: 'Soundboard & Focus Audio', category: 'Audio & Media', icon: '🔊', desc: 'Procedural rain/brown/pink/vinyl/drone mixer + 8-pad soundboard.', col: 4, row: 2 },
   { id: 'audio-viz', name: 'Ambient Visualizer', category: 'Audio & Media', icon: '∿', desc: 'Decorative spectrum, oscilloscope, and vectorscope animations.', col: 6, row: 1 },
 
-  // Desk & Productivity (8)
+  // Desk & Productivity (10)
   { id: 'big-clock', name: 'Clock Face (4 styles)', category: 'Desk & Productivity', icon: '◷', desc: 'Switch between Digital, Analog dial, Flip cards, and Day % progress.', col: 3, row: 2 },
   { id: 'todo-checklist', name: 'Tasks & Daily Habits', category: 'Desk & Productivity', icon: '☑', desc: 'Quick checklist with pinning plus auto-resetting daily habit counters.', col: 3, row: 2 },
   { id: 'chrono-timers', name: 'Stopwatch, Timers & Pomodoro', category: 'Desk & Productivity', icon: '⏱', desc: 'Concurrent countdowns, 0.1s lap stopwatch, and Pomodoro sprint cycle.', col: 3, row: 2 },
@@ -124,15 +137,19 @@ export const WIDGET_CATALOG = [
   { id: 'ics-calendar', name: 'Agenda & Quick Reminders', category: 'Desk & Productivity', icon: '📅', desc: 'Add local timed reminders right on the strip alongside synced ICS events.', col: 4, row: 1 },
   { id: 'quick-calc', name: 'Calculator & Unit Converter', category: 'Desk & Productivity', icon: '🧮', desc: 'Touch keypad calculator with history tape and instant unit/hex converter.', col: 4, row: 2 },
   { id: 'focus-notes', name: 'Focus Sprint & Scratchpad', category: 'Desk & Productivity', icon: '✎', desc: 'Simple 15/25/50 min focus timer paired with persistent quick notes.', col: 6, row: 1 },
+  { id: 'countdowns', name: 'Countdowns', category: 'Desk & Productivity', icon: '⏳', desc: 'Days until launches, trips, and birthdays with a big hero number.', col: 4, row: 1 },
+  { id: 'break-buddy', name: 'Break Buddy & Breathing', category: 'Desk & Productivity', icon: '🌿', desc: 'Eye, stretch, and water reminders that log your habits, plus guided breathing.', col: 3, row: 2 },
   { id: 'tally-counters', name: 'Counters & Stream Tallies', category: 'Desk & Productivity', icon: '🔢', desc: 'Big touch counters (Wins, Deaths, Coffee…) synced to OBS .txt files.', col: 4, row: 1 },
 
-  // Feeds & Weather (4)
+  // Feeds & Weather (5)
   { id: 'world-clocks-planner', name: 'World Clock & Time Slider', category: 'Feeds & Weather', icon: '🌐', desc: 'Compare time zones with work-hours badges and a ±12h meeting slider.', col: 4, row: 2 },
   { id: 'world-weather', name: 'Weather Forecast', category: 'Feeds & Weather', icon: '⛅', desc: 'Current conditions, feels-like, wind, and 3-day outlook via Open-Meteo.', col: 6, row: 1 },
   { id: 'air-daylight', name: 'Air Quality & Daylight Arc', category: 'Feeds & Weather', icon: '☀', desc: 'Live US AQI, PM2.5, UV index, and sunrise-to-sunset daylight arc.', col: 6, row: 1 },
+  { id: 'market-ticker', name: 'Crypto Ticker', category: 'Feeds & Weather', icon: '₿', desc: 'Live coin prices, 24h change, and 7-day sparklines (CoinGecko, no key).', col: 4, row: 1 },
   { id: 'live-feeds', name: 'Steam Deals & Tech News', category: 'Feeds & Weather', icon: '📰', desc: 'Live Steam specials, Hacker News top stories, and custom RSS/Atom feeds.', col: 4, row: 2 },
 
-  // Fun & Ambient (2)
+  // Fun & Ambient (3)
+  { id: 'photo-frame', name: 'Photo Frame', category: 'Fun & Ambient', icon: '🖼', desc: 'Slideshow of your own pictures with shuffle, speed, and smooth fades.', col: 6, row: 2 },
   { id: 'ambient-canvas', name: 'Interactive Ambient Art', category: 'Fun & Ambient', icon: '✦', desc: '5 touch-reactive canvas scenes with a 2560×720 full-screen takeover.', col: 4, row: 2 },
   { id: 'desk-arcade', name: 'Desk Toys & Mini-Games', category: 'Fun & Ambient', icon: '🎮', desc: 'Coin flip, dice roller, quick picker, reflex tester, and Brick Breaker.', col: 4, row: 2 },
 

@@ -46,7 +46,7 @@
         </div>
         <div class="hdr-right">
           <button class="pill accent" id="btnThemeCycle" title="Change theme">Theme</button>
-          <span class="pill" id="clockPill">--:--</span>
+          <button class="pill" id="clockPill" title="Start screensaver (S)">--:--</button>
           <button class="btn danger" id="btnBlank">Screen off</button>
         </div>
       </header>
@@ -90,6 +90,19 @@
       <div id="ambientHudScenes" style="display:flex;gap:6px;"></div>
       <button class="btn primary" id="btnExitAmbient">Exit</button>
     </div>
+  </div>
+
+  <!-- Screensaver: art or your photos with a big clock. Tap anywhere to wake. -->
+  <div id="screensaverOverlay" class="ss-overlay hidden" role="button" aria-label="Screensaver — tap to wake">
+    <canvas id="ssCanvas"></canvas>
+    <img class="ss-photo" id="ssPhotoA" alt="">
+    <img class="ss-photo" id="ssPhotoB" alt="">
+    <div class="ss-info" id="ssInfo">
+      <div class="ss-clock mono" id="ssClock">--:--</div>
+      <div class="ss-date" id="ssDate"></div>
+      <div class="ss-line" id="ssLine"></div>
+    </div>
+    <div class="ss-hint">Tap anywhere to wake</div>
   </div>
 
   <!-- Cleaning mode overlay -->

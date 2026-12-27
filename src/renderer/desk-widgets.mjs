@@ -1,5 +1,6 @@
 import { AMBIENT_LAYERS, SOUNDBOARD_PADS, soundEngine } from './sound-engine.mjs';
 import { AMBIENT_SCENES, ambientArt } from './ambient-art.mjs';
+import { esc, fmtMmSs, tileHdr, emptyState as emptyBox } from './ui-common.mjs';
 
 export const DESK_SYNC_WIDGETS = new Set([
   'todo-checklist',
@@ -10,11 +11,6 @@ export const DESK_SYNC_WIDGETS = new Set([
   'air-daylight',
 ]);
 
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const fmtMmSs = (sec) => {
-  const s = Math.max(0, Math.ceil(sec));
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-};
 const fmtStopwatch = (ms) => {
   const tenths = Math.floor(Math.max(0, ms) / 100);
   const t = tenths % 10;
@@ -241,14 +237,6 @@ function daylightArcSvg(sunriseIso, sunsetIso) {
         <span>↓ ${esc(set.label)}</span>
       </div>
     </div>`;
-}
-
-function tileHdr(title, meta = '') {
-  return `<div class="tile-hdr"><span class="tile-title">${title}</span>${meta ? `<span class="tile-meta">${meta}</span>` : ''}</div>`;
-}
-
-function emptyBox(text) {
-  return `<div class="empty-state">${text}</div>`;
 }
 
 export function renderDeskWidget(widgetId, rowSpan, s) {

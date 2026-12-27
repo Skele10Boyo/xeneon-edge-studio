@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.3.0
+
+**New**
+- **Glance page** (new default page, added once to existing layouts): Photo Frame, Break Buddy, big clock, Countdowns, Crypto Ticker and world weather.
+- **Photo Frame**: slideshow of your own pictures with fade, shuffle, pause and 10 s – 5 min intervals. Upload/delete photos in Control Center → Widgets, or drop files into `.xeneon-data/photos/`.
+- **Countdowns**: days-until tiles for trips, launches and birthdays (add/delete on the strip).
+- **Break Buddy**: 20-20-20 eye breaks, stretch and water reminders with snooze; finishing one logs the matching daily habit. Includes a guided breathing exercise (box, calm 4-7-8, easy).
+- **Crypto Ticker**: CoinGecko prices, 24 h change and 7-day sparklines; edit coins on the tile or in Settings.
+- **Screensaver**: after an idle time you choose (or tap the clock / press `S`), shows your photos with a slow Ken Burns pan or an ambient scene, with a big clock, now playing, weather and next event.
+- **Page auto-rotate** when idle, **swipe** between pages, and **keyboard shortcuts** (`←`/`→`, `PgUp`/`PgDn`, `1`–`9`, `E`, `A`, `S`, `Esc`) with a slide animation between pages.
+- Control Center → Settings has a new **Dashboard** card (screensaver, rotation, ticker coins); `xeneon-ctl help`, `photos` and `markets` commands.
+
+**Fixes & clean-up**
+- The 30-second background refresh no longer re-renders every tile — games, timers, canvases and half-typed inputs are no longer reset.
+- Bad input (missing fields, malformed JSON, wrong file type) now returns 400/404/413 with a clear message instead of a 500.
+- Photo uploads are checked by file signature, stored flat, and served with `nosniff`; static file path check tightened.
+- Old saved layouts are migrated (renamed widgets mapped, unknown widgets dropped).
+- Shared UI helpers (`ui-common.mjs`) replace duplicated escape/toast/API code across the dashboard, widgets and Control Center.
+- `xeneon-ctl help` exits 0 and lists every command; `get`/`set` check their arguments.
+
 ## 1.2.0
 
 **New desk widgets, mini-apps & feeds (28 built-in + Custom Widget across 7 pages)**

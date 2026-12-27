@@ -2,11 +2,21 @@ import { drawSparkline, drawRadialGauge, drawPassiveAudioViz } from './charts.mj
 import { DEFAULT_GRID_PAGES, WIDGET_CATALOG, WIDGET_CATEGORIES, THEMES } from './widgets.mjs';
 import { renderDeskWidget, bindDeskHandlers, tickDeskWidgets, drawDeskCanvases, DESK_SYNC_WIDGETS } from './desk-widgets.mjs';
 import { AMBIENT_SCENES, ambientArt } from './ambient-art.mjs';
+import { esc, num, fmtTime, tileHdr, emptyState, toast, api, run } from './ui-common.mjs';
+import { renderExtraWidget, bindExtraHandlers, tickExtraWidgets, drawExtraCanvases, drawExtraStatic, EXTRA_SYNC_WIDGETS } from './extra-widgets.mjs';
 
 const TELEMETRY_WIDGETS = new Set([
   'cpu-matrix', 'gpu-radar', 'health-score', 'smart-storage',
   'network-quality', 'process-watchdog', 'now-playing', 'sonora-mixer',
 ]);
+const SYNCED_DATA_WIDGETS = new Set([...DESK_SYNC_WIDGETS, ...EXTRA_SYNC_WIDGETS]);
+/** Widgets that only display server data, so a background refresh can safely redraw them. */
+const SOFT_REFRESH_WIDGETS = new Set([
+  ...TELEMETRY_WIDGETS, ...SYNCED_DATA_WIDGETS,
+  'world-weather', 'smart-home', 'obs-controller', 'display-controls', 'macro-deck',
+]);
+/** Widget ids renamed in earlier versions → current id (keeps old saved layouts working). */
+const LEGACY_WIDGET_IDS = { 'display-unlocker': 'display-controls' };
 
 const state = {
   snapshot: null,
@@ -25,40 +35,11 @@ const state = {
   history: [],
   artKey: '',
   artUrl: '',
+  lastActivity: Date.now(),
+  lastPageChange: Date.now(),
+  screensaverOn: false,
 };
 
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const num = (v, digits = 0) => (Number.isFinite(Number(v)) && v !== null ? Number(v).toFixed(digits) : '—');
-const fmtTime = (sec) => {
-  if (!Number.isFinite(sec) || sec < 0) return '0:00';
-  const m = Math.floor(sec / 60);
-  return `${m}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
-};
-
-function toast(msg) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.classList.remove('hidden');
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.add('hidden'), 2400);
-}
-
-async function api(method, url, body) {
-  const res = await fetch(url, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const ct = res.headers.get('content-type') || '';
-  if (ct.includes('application/json')) {
-    const json = await res.json();
-    if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
-    return json.data;
-  }
-  return res.text();
-}
-
-const run = (fn) => async (...args) => { try { await fn(...args); } catch (e) { toast(e.message); } };
 
 function applyTheme(themeId, customTheme) {
   document.body.dataset.theme = themeId || 'obsidian-ember';
@@ -97,13 +78,25 @@ function renderRail() {
     </button>
   `).join('');
   host.querySelectorAll('button[data-page]').forEach((btn) => {
-    btn.onclick = () => {
-      state.activePage = btn.dataset.page;
-      renderRail();
-      renderHeaderMeta();
-      renderGrid();
-    };
+    btn.onclick = () => goToPage(btn.dataset.page);
   });
+}
+
+/** Switches page by id, or by relative step (+1 / -1) when given a number. Animates the change. */
+function goToPage(target) {
+  const ids = state.pages.map((p) => p.id);
+  const cur = ids.indexOf(currentPage().id);
+  const nextIdx = typeof target === 'number' ? (cur + target + ids.length) % ids.length : ids.indexOf(target);
+  if (nextIdx < 0 || nextIdx === cur) return;
+  state.activePage = ids[nextIdx];
+  state.lastPageChange = Date.now();
+  renderRail();
+  renderHeaderMeta();
+  renderGrid();
+  const grid = document.getElementById('stripGrid');
+  grid.classList.remove('page-enter-left', 'page-enter-right');
+  void grid.offsetWidth; // restart the animation
+  grid.classList.add(nextIdx > cur ? 'page-enter-right' : 'page-enter-left');
 }
 
 function renderHeaderMeta() {
@@ -131,14 +124,6 @@ function renderHeaderMeta() {
 
   const blankBtn = document.getElementById('btnBlank');
   blankBtn.textContent = s.hardware?.readable?.powerMode === 'on' ? 'Screen off' : 'Wake';
-}
-
-function tileHdr(title, meta = '') {
-  return `<div class="tile-hdr"><span class="tile-title">${title}</span>${meta ? `<span class="tile-meta">${meta}</span>` : ''}</div>`;
-}
-
-function emptyState(text) {
-  return `<div class="empty-state">${text}</div>`;
 }
 
 function displayControls(s, compact) {
@@ -180,7 +165,7 @@ function displayControls(s, compact) {
 
 function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
   const s = state.snapshot;
-  const deskOut = renderDeskWidget(widgetId, rowSpan, s);
+  const deskOut = renderDeskWidget(widgetId, rowSpan, s) ?? renderExtraWidget(widgetId, rowSpan, s);
   if (deskOut !== null) return deskOut;
 
   const t = s.telemetry || {};
@@ -190,7 +175,6 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
   const h = s.health || { score: 100, grade: 'Good', subScores: {}, alerts: [] };
 
   switch (widgetId) {
-    case 'display-unlocker': // legacy id from older saved layouts
     case 'display-controls':
       return displayControls(s, rowSpan === 1);
 
@@ -419,7 +403,7 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
 }
 
 function editBarHtml(tile, idx, total) {
-  const opts = WIDGET_CATALOG.map((w) => `<option value="${esc(w.id)}" ${w.id === tile.widget || (tile.widget === 'display-unlocker' && w.id === 'display-controls') ? 'selected' : ''}>${esc(w.name)}</option>`).join('');
+  const opts = WIDGET_CATALOG.map((w) => `<option value="${esc(w.id)}" ${w.id === tile.widget ? 'selected' : ''}>${esc(w.name)}</option>`).join('');
   return `<div class="edit-bar">
     <select data-tile-widget="${idx}" title="Swap widget">${opts}</select>
     <button data-resize-w="-1" data-idx="${idx}" title="Narrower">−</button>
@@ -510,6 +494,8 @@ function drawLiveVisuals() {
   drawSparkline(document.querySelector('[data-spark="net"]'), pings, { color: '#10b981', max: Math.max(40, ...pings) });
   const hScore = state.snapshot?.health?.score ?? 100;
   drawRadialGauge(document.getElementById('healthGauge'), hScore, hScore >= 80 ? '#10b981' : hScore >= 55 ? '#f59e0b' : '#f43f5e');
+
+  drawExtraStatic(() => state.snapshot);
 
   document.querySelectorAll('iframe[src^="/widgets/custom/"]').forEach((fr) => {
     try { fr.contentWindow?.postMessage({ type: 'xeneon-telemetry', payload: state.snapshot?.telemetry }, '*'); } catch {}
@@ -614,6 +600,13 @@ function bindTileHandlers() {
     renderTile,
     openAmbientFullscreen,
   });
+  bindExtraHandlers({
+    api,
+    toast,
+    getSnapshot: () => state.snapshot,
+    setDesk: (snap) => { if (state.snapshot) state.snapshot.desk = snap; },
+    renderTile,
+  });
 
   // Layout edit bar handlers
   document.querySelectorAll('[data-tile-widget]').forEach((sel) => {
@@ -663,6 +656,40 @@ function validPages(pages) {
   return Array.isArray(pages) && pages.length && pages.every((p) => p.id && Array.isArray(p.tiles));
 }
 
+/**
+ * Cleans up a saved layout: renames legacy widget ids, drops unknown widgets, and
+ * appends any built-in page introduced in a newer version (offered once, so a page
+ * the user deleted stays deleted).
+ */
+function normalizePages(pages) {
+  const known = new Set(WIDGET_CATALOG.map((w) => w.id));
+  const out = pages.map((p) => ({
+    ...p,
+    tiles: p.tiles
+      .map((t) => ({ ...t, widget: LEGACY_WIDGET_IDS[t.widget] || t.widget }))
+      .filter((t) => known.has(t.widget)),
+  }));
+  let offered = [];
+  try { offered = JSON.parse(localStorage.getItem('edgeStudio.offeredPages') || '[]'); } catch {}
+  if (!Array.isArray(offered) || !offered.length) offered = ['system', 'productivity', 'planner', 'lounge', 'gaming', 'audio', 'deck'];
+  let appended = false;
+  for (const def of DEFAULT_GRID_PAGES) {
+    if (offered.includes(def.id) && !freshlyOfferedPages.has(def.id)) continue;
+    if (!offered.includes(def.id)) {
+      offered.push(def.id);
+      freshlyOfferedPages.add(def.id);
+    }
+    if (!out.some((p) => p.id === def.id)) {
+      out.push(structuredClone(def));
+      appended = true;
+    }
+  }
+  try { localStorage.setItem('edgeStudio.offeredPages', JSON.stringify(offered)); } catch {}
+  if (appended) setTimeout(saveLayout, 0); // runs after the caller stores the result in state.pages
+  return out;
+}
+const freshlyOfferedPages = new Set();
+
 function saveLayout() {
   try { localStorage.setItem('edgeStudio.pages.v2', JSON.stringify(state.pages)); } catch {}
   api('POST', '/api/ui-state', { gridPages: state.pages }).catch(() => {});
@@ -671,7 +698,7 @@ function saveLayout() {
 function loadLayoutLocal() {
   try {
     const saved = JSON.parse(localStorage.getItem('edgeStudio.pages.v2') || 'null');
-    if (validPages(saved)) state.pages = saved;
+    if (validPages(saved)) state.pages = normalizePages(saved);
   } catch {}
 }
 
@@ -767,23 +794,34 @@ async function dockSonora() {
   renderGrid();
 }
 
-function ingestSnapshot(data) {
+/**
+ * Applies a full status snapshot. `soft` (used by the 30 s background refresh) only
+ * redraws data widgets, so games, canvases, timers, and half-typed inputs aren't reset.
+ */
+function ingestSnapshot(data, { soft = false } = {}) {
+  const prevPhotos = JSON.stringify(state.snapshot?.photos || []);
   state.snapshot = data;
   state.history = data.history || [];
   if (!state.layoutLoadedFromServer && validPages(data.uiState?.gridPages)) {
-    state.pages = data.uiState.gridPages;
+    state.pages = normalizePages(data.uiState.gridPages);
     state.layoutLoadedFromServer = true;
   }
   applyTheme(data.uiState?.theme, data.uiState?.customTheme);
   applyLayoutClass(data.uiState?.layoutMode);
   renderHeaderMeta();
-  renderRail();
-  renderGrid();
+  if (soft) {
+    const set = new Set(SOFT_REFRESH_WIDGETS);
+    if (JSON.stringify(data.photos || []) !== prevPhotos) set.add('photo-frame');
+    renderTilesInSet(set);
+  } else {
+    renderRail();
+    renderGrid();
+  }
   refreshArtwork();
 }
 
-async function refreshStatus() {
-  ingestSnapshot(await api('GET', '/api/status'));
+async function refreshStatus(opts) {
+  ingestSnapshot(await api('GET', '/api/status'), opts);
 }
 
 /* ---------------- Header & Edit Toolbar ---------------- */
@@ -916,7 +954,11 @@ function connectWs() {
       } else if (msg.type === 'desk') {
         if (!state.snapshot) return;
         state.snapshot.desk = msg.data;
-        renderTilesInSet(DESK_SYNC_WIDGETS);
+        renderTilesInSet(SYNCED_DATA_WIDGETS);
+      } else if (msg.type === 'photos') {
+        if (!state.snapshot) return;
+        state.snapshot.photos = msg.data;
+        renderTile('photo-frame');
       } else if (msg.type === 'obs') {
         if (!state.snapshot) return;
         state.snapshot.obs = msg.data;
@@ -926,7 +968,7 @@ function connectWs() {
         const prevPages = JSON.stringify(state.pages);
         state.snapshot.uiState = msg.data;
         if (validPages(msg.data?.gridPages) && JSON.stringify(msg.data.gridPages) !== prevPages && !state.editMode) {
-          state.pages = msg.data.gridPages;
+          state.pages = normalizePages(msg.data.gridPages);
           renderRail();
           renderGrid();
         }
@@ -954,6 +996,9 @@ setInterval(() => {
     toast,
     renderTile,
   });
+  tickExtraWidgets({ getSnapshot: () => state.snapshot, toast, renderTile });
+  if (state.screensaverOn) updateScreensaverInfo(now);
+  checkIdleAndRotation();
   if (state.timerRunning && state.timerSec > 0) {
     state.timerSec -= 1;
     const d = document.querySelector('[data-timer-display]');
@@ -967,7 +1012,7 @@ setInterval(() => {
 }, 1000);
 
 // Weather / calendar / AQI / feeds refresh in the background on the server
-setInterval(() => { if (!interacting && !state.editMode) refreshStatus().catch(() => {}); }, 30000);
+setInterval(() => { if (!interacting && !state.editMode) refreshStatus({ soft: true }).catch(() => {}); }, 30000);
 
 function animLoop(now) {
   const nowSec = now / 1000;
@@ -976,6 +1021,8 @@ function animLoop(now) {
     const cs = getComputedStyle(document.body);
     drawPassiveAudioViz(c, state.vizMode, nowSec, 0.35, cs.getPropertyValue('--accent').trim() || '#f59e0b', cs.getPropertyValue('--accent-2').trim() || '#38bdf8');
   }
+  drawExtraCanvases(now);
+  if (state.screensaverOn) drawScreensaver(nowSec);
   drawDeskCanvases(nowSec, {
     onBreakerEnd: (score) => {
       api('POST', '/api/desk/scores', { game: 'breaker', score })
@@ -990,6 +1037,151 @@ requestAnimationFrame(animLoop);
 if (window.xeneonShell?.onToggleTouchLock) {
   window.xeneonShell.onToggleTouchLock(() => lockOverlay.classList.toggle('hidden'));
 }
+
+/* ---------------- Screensaver, page rotation, swipe & keyboard ---------------- */
+
+const ssOverlay = document.getElementById('screensaverOverlay');
+const ssPhotos = [document.getElementById('ssPhotoA'), document.getElementById('ssPhotoB')];
+const ss = { photoIdx: -1, photoSwapAt: 0, front: 0, savedScene: null };
+
+function screensaverPrefs() {
+  return state.snapshot?.uiState?.screensaver || { idleMin: 0, scene: 'starfield', showClock: true };
+}
+
+function usePhotoScene() {
+  return screensaverPrefs().scene === 'photos' && (state.snapshot?.photos || []).length > 0;
+}
+
+function showNextScreensaverPhoto() {
+  const photos = state.snapshot?.photos || [];
+  if (!photos.length) return;
+  ss.photoIdx = photos.length === 1 ? 0 : (ss.photoIdx + 1 + Math.floor(Math.random() * (photos.length - 1))) % photos.length;
+  const incoming = ssPhotos[1 - ss.front];
+  const outgoing = ssPhotos[ss.front];
+  incoming.onload = () => {
+    incoming.classList.remove('kb-a', 'kb-b');
+    void incoming.offsetWidth;
+    incoming.classList.add('visible', Math.random() > 0.5 ? 'kb-a' : 'kb-b');
+    outgoing.classList.remove('visible');
+    ss.front = 1 - ss.front;
+  };
+  incoming.src = `/photos/${encodeURIComponent(photos[ss.photoIdx].name)}`;
+  ss.photoSwapAt = Date.now() + 12000;
+}
+
+function startScreensaver() {
+  if (state.screensaverOn) return;
+  state.screensaverOn = true;
+  const prefs = screensaverPrefs();
+  ssOverlay.classList.toggle('photo-mode', usePhotoScene());
+  ssOverlay.classList.toggle('no-clock', prefs.showClock === false);
+  if (usePhotoScene()) {
+    showNextScreensaverPhoto();
+  } else {
+    ss.savedScene = ambientArt.scene;
+    ambientArt.setScene(prefs.scene === 'photos' ? 'starfield' : prefs.scene);
+  }
+  updateScreensaverInfo(new Date());
+  ssOverlay.classList.remove('hidden');
+}
+
+function stopScreensaver() {
+  if (!state.screensaverOn) return;
+  state.screensaverOn = false;
+  ssOverlay.classList.add('hidden');
+  ssPhotos.forEach((img) => img.classList.remove('visible', 'kb-a', 'kb-b'));
+  if (ss.savedScene) ambientArt.setScene(ss.savedScene);
+  ss.savedScene = null;
+  state.lastActivity = Date.now();
+}
+
+function updateScreensaverInfo(now) {
+  document.getElementById('ssClock').textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  document.getElementById('ssDate').textContent = now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
+  const s = state.snapshot || {};
+  const parts = [];
+  const m = s.telemetry?.media;
+  if (m?.playing && m.title) parts.push(`♫ ${m.title}${m.artist ? ` — ${m.artist}` : ''}`);
+  const w = s.uiState?.weatherCache;
+  if (w && w.temp !== undefined) parts.push(`${w.temp}${w.tempUnit || '°'} ${w.condition || ''}`.trim());
+  const upcoming = [...(s.desk?.localEvents || []), ...(s.uiState?.calendarCache || [])]
+    .filter((e) => e.startIso && new Date(e.startIso) > now)
+    .sort((a, b) => a.startIso.localeCompare(b.startIso))[0];
+  if (upcoming) parts.push(`Next: ${upcoming.summary} at ${new Date(upcoming.startIso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+  document.getElementById('ssLine').textContent = parts.join('   ·   ');
+  if (usePhotoScene() && Date.now() >= ss.photoSwapAt) showNextScreensaverPhoto();
+}
+
+function drawScreensaver(nowSec) {
+  if (usePhotoScene()) return;
+  ambientArt.draw(document.getElementById('ssCanvas'), nowSec);
+}
+
+function overlaysOpen() {
+  return !galleryOverlay.classList.contains('hidden')
+    || !ambientOverlay.classList.contains('hidden')
+    || !lockOverlay.classList.contains('hidden');
+}
+
+function checkIdleAndRotation() {
+  if (state.screensaverOn || state.editMode || overlaysOpen()) return;
+  const idleMs = Date.now() - state.lastActivity;
+  const idleMin = Number(screensaverPrefs().idleMin) || 0;
+  if (idleMin > 0 && idleMs >= idleMin * 60000) {
+    startScreensaver();
+    return;
+  }
+  const cycleSec = Number(state.snapshot?.uiState?.autoCycleSec) || 0;
+  if (cycleSec > 0 && state.pages.length > 1 && idleMs >= 20000 && Date.now() - state.lastPageChange >= cycleSec * 1000) {
+    goToPage(1);
+  }
+}
+
+ssOverlay.addEventListener('click', stopScreensaver);
+document.getElementById('clockPill').onclick = startScreensaver;
+for (const ev of ['pointerdown', 'keydown', 'wheel']) {
+  document.addEventListener(ev, () => { state.lastActivity = Date.now(); }, { passive: true, capture: true });
+}
+
+// Swipe left/right anywhere on the grid to change pages (skips sliders, inputs, games, and art canvases)
+const swipe = { x: 0, y: 0, t: 0, active: false };
+const stripGrid = document.getElementById('stripGrid');
+stripGrid.addEventListener('pointerdown', (e) => {
+  swipe.active = !state.editMode && !e.target.closest('input, textarea, select, canvas, iframe, .pf-stage');
+  swipe.x = e.clientX;
+  swipe.y = e.clientY;
+  swipe.t = Date.now();
+});
+stripGrid.addEventListener('pointerup', (e) => {
+  if (!swipe.active) return;
+  swipe.active = false;
+  const dx = e.clientX - swipe.x;
+  const dy = e.clientY - swipe.y;
+  if (Math.abs(dx) > 140 && Math.abs(dy) < 70 && Date.now() - swipe.t < 700) goToPage(dx < 0 ? 1 : -1);
+});
+
+// Keyboard shortcuts (handy with a keyboard or a macro pad)
+document.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.closest?.('input, textarea, select, [contenteditable]')) return;
+  if (state.screensaverOn) { stopScreensaver(); e.preventDefault(); return; }
+  const k = e.key;
+  if (k === 'Escape') {
+    if (!galleryOverlay.classList.contains('hidden')) galleryOverlay.classList.add('hidden');
+    else if (!ambientOverlay.classList.contains('hidden')) ambientOverlay.classList.add('hidden');
+    else if (state.editMode) setEditMode(false);
+    return;
+  }
+  if (overlaysOpen()) return;
+  if (k === 'ArrowRight' || k === 'PageDown') goToPage(1);
+  else if (k === 'ArrowLeft' || k === 'PageUp') goToPage(-1);
+  else if (/^[1-9]$/.test(k) && state.pages[Number(k) - 1]) goToPage(state.pages[Number(k) - 1].id);
+  else if (k === 'e' || k === 'E') setEditMode(!state.editMode);
+  else if (k === 'a' || k === 'A') openGallery();
+  else if (k === 's' || k === 'S') startScreensaver();
+  else return;
+  e.preventDefault();
+});
 
 loadLayoutLocal();
 refreshStatus().then(connectWs).catch((e) => { toast(e.message); connectWs(); });

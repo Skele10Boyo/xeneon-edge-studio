@@ -162,8 +162,8 @@ test('Safe calculator evaluator, widget catalog integrity, and /api/desk endpoin
   assert.throws(() => evaluateExpression('1/0'));
   assert.throws(() => evaluateExpression('process.exit(1)'));
 
-  // 29 catalog entries (28 built-in + custom-slot) and all default page tiles exist
-  assert.ok(WIDGET_CATALOG.length >= 28);
+  // 33 catalog entries (32 built-in + custom-slot) and all default page tiles exist
+  assert.ok(WIDGET_CATALOG.length >= 33);
   const ids = new Set(WIDGET_CATALOG.map((w) => w.id));
   for (const p of DEFAULT_GRID_PAGES) {
     assert.equal(p.tiles.reduce((acc, t) => acc + t.col * t.row, 0), 36, `Page ${p.id} fills 12x3 grid`);

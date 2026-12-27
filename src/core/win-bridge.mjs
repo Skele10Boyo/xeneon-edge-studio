@@ -48,7 +48,7 @@ export class PlatformBridge {
     this._prevCpu = sampleCpuTimes();
     this._lastNet = null;
     this._lastNetAt = 0;
-        this._touchState = { noActivate: true, cursorGuard: true, digimonMapped: true };
+    this._touchState = { noActivate: true, cursorGuard: true, digimonMapped: true };
   }
 
   async init() {

@@ -1,4 +1,5 @@
 import { WIDGET_CATALOG, WIDGET_CATEGORIES, DEFAULT_GRID_PAGES, DECK_TEMPLATES } from './widgets.mjs';
+import { esc, toast, api, run } from './ui-common.mjs';
 
 const state = {
   tab: 'display',
@@ -9,38 +10,12 @@ const state = {
   deckPageIdx: 0,
   scheduleDraft: null,
   galleryCategory: 'All',
-  dirty: false,
 };
 
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
-function toast(msg) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.classList.remove('hidden');
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.add('hidden'), 2800);
-}
-
-async function api(method, url, body) {
-  const res = await fetch(url, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const ct = res.headers.get('content-type') || '';
-  if (ct.includes('application/json')) {
-    const j = await res.json();
-    if (!res.ok || j.ok === false) throw new Error(j.error || `HTTP ${res.status}`);
-    return j.data ?? j;
-  }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.text();
-}
-
-const run = (fn) => async (...args) => { try { await fn(...args); } catch (e) { toast(e.message); } };
+const SS_SCENES = [['photos', 'My photos'], ['starfield', 'Starfield'], ['orbs', 'Glow orbs'], ['rain', 'Rain'], ['synthgrid', 'Synth grid'], ['ripples', 'Ripples']];
 
 function download(name, text, type) {
   const a = document.createElement('a');
@@ -516,6 +491,21 @@ function tabWidgets(host) {
         <label class="af"><span>JavaScript</span><textarea class="input-sm" id="cwJs" rows="4" placeholder="window.addEventListener('message', e => { if (e.data.type === 'xeneon-telemetry') document.getElementById('v').textContent = Math.round(e.data.payload.cpu.loadPct) + '%'; })"></textarea></label>
         <button class="btn primary" id="btnSaveCw">Save widget</button>
       </div>
+    </div>
+    <div class="cc-card">
+      <div class="kv-row" style="flex-wrap:wrap;gap:8px;">
+        <h3>Photos (${(s.photos || []).length})</h3>
+        <label class="btn primary" style="cursor:pointer;">+ Add photos<input type="file" id="photoFiles" accept="image/jpeg,image/png,image/webp,image/gif" multiple hidden></label>
+      </div>
+      <div class="sub-num">Used by the Photo Frame widget and the photo screensaver. JPG, PNG, WebP or GIF up to 8 MB each. You can also drop files straight into <code id="photoFolder">.xeneon-data/photos</code>.</div>
+      <div class="photo-grid">
+        ${(s.photos || []).map((p) => `
+          <div class="photo-card">
+            <img src="/photos/${encodeURIComponent(p.name)}" alt="" loading="lazy">
+            <div class="photo-name" title="${esc(p.name)}">${esc(p.name)}</div>
+            <button class="btn btn-xs danger" data-del-photo="${esc(p.name)}">Delete</button>
+          </div>`).join('') || '<div class="sub-num">No photos yet.</div>'}
+      </div>
     </div>`;
 
   $$('[data-cc-cat]', host).forEach((b) => { b.onclick = () => { state.galleryCategory = b.dataset.ccCat; tabWidgets(host); }; });
@@ -547,6 +537,35 @@ function tabWidgets(host) {
     await loadSnapshot();
   });
   $$('[data-del-w]', host).forEach((b) => { b.onclick = run(async () => { await api('DELETE', `/api/widgets/custom/${encodeURIComponent(b.dataset.delW)}`); await loadSnapshot(); }); });
+
+  api('GET', '/api/photos').then((d) => { const el = $('#photoFolder'); if (el && d?.folder) el.textContent = d.folder; }).catch(() => {});
+  const readAsDataUrl = (file) => new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    fr.readAsDataURL(file);
+  });
+  $('#photoFiles').onchange = run(async (e) => {
+    const files = [...(e.target.files || [])];
+    let added = 0;
+    const skipped = [];
+    for (const f of files) {
+      if (f.size > 8 * 1024 * 1024) { skipped.push(`${f.name} (over 8 MB)`); continue; }
+      try {
+        await api('POST', '/api/photos', { name: f.name, dataUrl: await readAsDataUrl(f) });
+        added += 1;
+      } catch (err) { skipped.push(`${f.name} (${err.message})`); }
+    }
+    toast(skipped.length ? `Added ${added}; skipped ${skipped.join(', ')}` : `Added ${added} photo${added === 1 ? '' : 's'}`, 4000);
+    await loadSnapshot();
+  });
+  $$('[data-del-photo]', host).forEach((b) => {
+    b.onclick = run(async () => {
+      await api('DELETE', `/api/photos/${encodeURIComponent(b.dataset.delPhoto)}`);
+      toast('Photo removed');
+      await loadSnapshot();
+    });
+  });
 }
 
 function tabSettings(host) {
@@ -555,6 +574,8 @@ function tabSettings(host) {
   const idle = st.idlePolicy || {};
   const status = st.status || {};
   const auto = st.autostart || {};
+  const ui = state.snapshot.uiState || {};
+  const ss = ui.screensaver || {};
   const statusChip = (ok, okText, badText) => `<span class="badge-chip ${ok ? '' : 'warn'}">${ok ? okText : badText}</span>`;
   host.innerHTML = `<div class="cc-grid settings">
     <div class="cc-card">
@@ -571,7 +592,19 @@ function tabSettings(host) {
     </div>
 
     <div class="cc-card">
-      <h3>Weather & clocks</h3>
+      <h3>Dashboard</h3>
+      <div class="form-grid">
+        <label class="af"><span>Screensaver after</span><select id="ssIdle">${[0, 2, 5, 10, 15, 30, 60].map((m) => `<option value="${m}" ${Number(ss.idleMin) === m ? 'selected' : ''}>${m ? `${m} min idle` : 'Off'}</option>`).join('')}</select></label>
+        <label class="af"><span>Screensaver scene</span><select id="ssScene">${SS_SCENES.map(([v, l]) => `<option value="${v}" ${ss.scene === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        <label class="af"><span>Rotate pages when idle</span><select id="autoCycle">${[0, 15, 30, 60, 120, 300].map((sec) => `<option value="${sec}" ${Number(ui.autoCycleSec) === sec ? 'selected' : ''}>${sec ? `every ${sec < 60 ? `${sec} s` : `${sec / 60} min`}` : 'Off'}</option>`).join('')}</select></label>
+      </div>
+      <div class="kv-row"><span>Show clock &amp; now playing on the screensaver</span><label class="switch"><input type="checkbox" id="ssClockOn" ${ss.showClock !== false ? 'checked' : ''}><span></span></label></div>
+      <label class="af"><span>Crypto ticker coins (CoinGecko ids, comma separated)</span><input id="mktCoins" value="${esc((state.snapshot.desk?.marketConfig?.coins || []).join(', '))}" placeholder="bitcoin, ethereum, solana"></label>
+      <div class="sub-num">The screensaver only covers the dashboard; the hardware dimming above still applies. On the Edge: swipe or ←/→ to change pages, 1–9 to jump, S for screensaver, E to edit, A for the widget gallery.</div>
+    </div>
+
+    <div class="cc-card">
+      <h3>Weather &amp; clocks</h3>
       <div class="form-grid">
         <label class="af"><span>City</span><input id="wCity" value="${esc(i.weatherCity)}"></label>
         <div style="display:flex;align-items:end;"><button class="btn" id="wFind">Find & use</button></div>
@@ -668,6 +701,15 @@ xeneon-ctl health report --format html</pre>
     const prevRss = state.snapshot.desk?.feedConfig?.customRssUrl || '';
     if (rssVal !== prevRss) {
       state.snapshot.desk = await api('POST', '/api/desk/feeds', { customRssUrl: rssVal, refresh: Boolean(rssVal), only: 'rss' });
+    }
+    state.snapshot.uiState = await api('POST', '/api/ui-state', {
+      screensaver: { idleMin: Number($('#ssIdle').value), scene: $('#ssScene').value, showClock: $('#ssClockOn').checked },
+      autoCycleSec: Number($('#autoCycle').value),
+    });
+    const coins = $('#mktCoins').value.split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+    const prevCoins = state.snapshot.desk?.marketConfig?.coins || [];
+    if (coins.length && coins.join(',') !== prevCoins.join(',')) {
+      state.snapshot.desk = await api('POST', '/api/desk/markets', { coins });
     }
     if (!quiet) toast('Settings saved');
   };

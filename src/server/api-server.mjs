@@ -15,6 +15,8 @@ import { NetworkProbe, DEFAULT_PROBE_TARGETS } from '../core/net-probe.mjs';
 import { Scheduler } from '../core/scheduler.mjs';
 import { AutostartManager } from '../core/autostart.mjs';
 import { DeskAppsManager } from '../core/desk-apps.mjs';
+import { InputError } from '../core/errors.mjs';
+import { PhotoLibrary, MAX_PHOTO_BYTES } from '../core/photo-library.mjs';
 import {
   fetchOpenMeteoWeather,
   geocodeCity,
@@ -48,17 +50,21 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-async function readBody(req) {
+async function readBody(req, maxBytes = 4 * 1024 * 1024) {
   const chunks = [];
   let len = 0;
   for await (const c of req) {
     len += c.length;
-    if (len > 4 * 1024 * 1024) throw new Error('Request payload too large');
+    if (len > maxBytes) throw new InputError('Request payload too large', 413);
     chunks.push(c);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
-  return JSON.parse(raw);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new InputError('Request body is not valid JSON');
+  }
 }
 
 function readJsonFile(file, fallback) {
@@ -115,6 +121,26 @@ export function isTrustedRequest(req, port) {
   return allowed.has(origin);
 }
 
+const SCREENSAVER_SCENES = ['starfield', 'orbs', 'rain', 'synthgrid', 'ripples', 'photos'];
+
+/** Dashboard screensaver: after N idle minutes show art/photos with a big clock (0 = off). */
+export function sanitizeScreensaver(raw = {}) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const idleMin = Math.round(Number(r.idleMin));
+  return {
+    idleMin: Number.isFinite(idleMin) ? Math.max(0, Math.min(240, idleMin)) : 0,
+    scene: SCREENSAVER_SCENES.includes(r.scene) ? r.scene : 'starfield',
+    showClock: r.showClock === undefined ? true : Boolean(r.showClock),
+  };
+}
+
+/** Auto-rotate dashboard pages every N seconds (0 = off, otherwise 10–3600). */
+export function sanitizeAutoCycle(raw) {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.max(10, Math.min(3600, n));
+}
+
 export async function createXeneonServer(opts = {}) {
   const host = opts.host || '127.0.0.1';
   const port = opts.port ?? Number(process.env.XENEON_PORT || APP_DEFAULTS.port);
@@ -132,6 +158,7 @@ export async function createXeneonServer(opts = {}) {
   const customWidgets = new CustomWidgetLoader({ dataDir });
   const autostart = opts.autostart || new AutostartManager();
   const deskApps = new DeskAppsManager({ dataDir });
+  const photos = new PhotoLibrary({ dataDir });
 
   // Seed one sample custom widget (shows how the iCUE-compatible widget API works)
   if (customWidgets.listWidgets().length === 0) {
@@ -165,6 +192,8 @@ export async function createXeneonServer(opts = {}) {
   uiState.weatherCache ??= null;
   uiState.calendarCache ??= [];
   uiState.calendarError ??= null;
+  uiState.screensaver = sanitizeScreensaver(uiState.screensaver);
+  uiState.autoCycleSec = sanitizeAutoCycle(uiState.autoCycleSec);
   // Remove placeholder data written by pre-1.1 builds
   delete uiState.smartHomeEntities;
   if (Array.isArray(uiState.calendarCache) && uiState.calendarCache.some((e) => e.summary === 'Studio Session — Acoustic Check')) uiState.calendarCache = [];
@@ -343,6 +372,7 @@ export async function createXeneonServer(opts = {}) {
       customWidgets: customWidgets.listWidgets(),
       schedule: scheduler.list(),
       desk: deskApps.getSnapshot(),
+      photos: photos.list(),
       integrationStatus: integrationStatus(),
       uiState: publicUiState(),
       schema: { readable: READABLE_SETTINGS, menuOnly: MENU_ONLY_SETTINGS },
@@ -425,6 +455,14 @@ export async function createXeneonServer(opts = {}) {
         if (!html) return sendJson(res, 404, { ok: false, error: 'Widget not found' });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(html);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/photos/')) {
+        const hit = photos.resolve(decodeURIComponent(pathname.slice('/photos/'.length)));
+        if (!hit) return sendJson(res, 404, { ok: false, error: 'Photo not found' });
+        res.writeHead(200, { 'Content-Type': hit.mime, 'Cache-Control': 'max-age=300', 'X-Content-Type-Options': 'nosniff' });
+        fs.createReadStream(hit.file).pipe(res);
         return;
       }
 
@@ -667,6 +705,8 @@ export async function createXeneonServer(opts = {}) {
             const body = await readBody(req);
             const allowed = ['theme', 'customTheme', 'activePage', 'layoutMode', 'notes', 'gridPages'];
             for (const k of allowed) if (k in body) uiState[k] = body[k];
+            if ('screensaver' in body) uiState.screensaver = sanitizeScreensaver({ ...uiState.screensaver, ...body.screensaver });
+            if ('autoCycleSec' in body) uiState.autoCycleSec = sanitizeAutoCycle(body.autoCycleSec);
             persist();
             broadcast({ type: 'uiState', data: publicUiState() });
             return sendJson(res, 200, { ok: true, data: publicUiState() });
@@ -800,6 +840,32 @@ export async function createXeneonServer(opts = {}) {
             return sendJson(res, 200, { ok: true, data: snap });
           }
 
+          case 'POST /api/desk/countdowns': {
+            const body = await readBody(req);
+            const snap = deskApps.mutateCountdowns(body);
+            broadcast({ type: 'desk', data: snap });
+            return sendJson(res, 200, { ok: true, data: snap });
+          }
+
+          case 'POST /api/desk/markets': {
+            const body = await readBody(req);
+            if (body.coins !== undefined) deskApps.updateMarketConfig(body);
+            if (body.refresh || body.coins !== undefined) await deskApps.refreshMarkets();
+            const snap = deskApps.getSnapshot();
+            broadcast({ type: 'desk', data: snap });
+            return sendJson(res, 200, { ok: true, data: snap });
+          }
+
+          case 'GET /api/photos':
+            return sendJson(res, 200, { ok: true, data: { folder: photos.dir, photos: photos.list() } });
+
+          case 'POST /api/photos': {
+            const body = await readBody(req, Math.ceil(MAX_PHOTO_BYTES * 1.4) + 4096);
+            const name = photos.add(body);
+            broadcast({ type: 'photos', data: photos.list() });
+            return sendJson(res, 200, { ok: true, data: { name, photos: photos.list() } });
+          }
+
           case 'POST /api/desk/clipboard': {
             const body = await readBody(req);
             return sendJson(res, 200, { ok: true, data: await bridge.setClipboardText(body.text) });
@@ -819,6 +885,11 @@ export async function createXeneonServer(opts = {}) {
           res.end(presets.exportPreset(name));
           return;
         }
+        if (req.method === 'DELETE' && pathname.startsWith('/api/photos/')) {
+          photos.remove(decodeURIComponent(pathname.slice('/api/photos/'.length)));
+          broadcast({ type: 'photos', data: photos.list() });
+          return sendJson(res, 200, { ok: true, data: photos.list() });
+        }
         if (req.method === 'DELETE' && pathname.startsWith('/api/widgets/custom/')) {
           const id = decodeURIComponent(pathname.slice('/api/widgets/custom/'.length));
           const out = customWidgets.deleteWidget(id);
@@ -834,13 +905,16 @@ export async function createXeneonServer(opts = {}) {
         : pathname === '/control' ? 'control-center.html'
           : pathname.replace(/^\/+/, '');
       const full = path.resolve(RENDERER_DIR, rel);
-      if (!full.startsWith(RENDERER_DIR)) return sendJson(res, 403, { ok: false, error: 'Forbidden' });
+      if (!full.startsWith(RENDERER_DIR + path.sep)) return sendJson(res, 403, { ok: false, error: 'Forbidden' });
       if (!fs.existsSync(full) || fs.statSync(full).isDirectory()) return sendJson(res, 404, { ok: false, error: 'Not found' });
       const ext = path.extname(full).toLowerCase();
       res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
       fs.createReadStream(full).pipe(res);
     } catch (err) {
-      sendJson(res, err.code === 'SAFETY_REFUSED' || String(err.name) === 'SafetyRefusedError' ? 400 : 500, {
+      const status = err.code === 'SAFETY_REFUSED' || String(err.name) === 'SafetyRefusedError' ? 400
+        : Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode
+          : 500;
+      sendJson(res, status, {
         ok: false,
         error: err.message,
         code: err.code || 'SERVER_ERROR',
@@ -909,6 +983,11 @@ export async function createXeneonServer(opts = {}) {
     every(10000, refreshHomeAssistant);
     deskApps.refreshFeeds().catch(() => {});
     every(15 * 60 * 1000, () => deskApps.refreshFeeds());
+    deskApps.refreshMarkets().catch(() => {});
+    every(5 * 60 * 1000, async () => {
+      await deskApps.refreshMarkets();
+      broadcast({ type: 'desk', data: deskApps.getSnapshot() });
+    });
     scheduler.start();
     if (integ().obsEnabled) obs.configure({ enabled: true });
   }
@@ -922,7 +1001,7 @@ export async function createXeneonServer(opts = {}) {
     url: `http://${host}:${actualPort}`,
     httpServer,
     ws,
-    services: { bridge, hw, sonora, presets, health, obs, macros, customWidgets, netProbe, scheduler, autostart, deskApps },
+    services: { bridge, hw, sonora, presets, health, obs, macros, customWidgets, netProbe, scheduler, autostart, deskApps, photos },
     async close() {
       clearInterval(pollTimer);
       for (const t of timers) clearInterval(t);

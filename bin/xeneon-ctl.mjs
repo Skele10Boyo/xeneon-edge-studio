@@ -43,17 +43,39 @@ function parseVal(v) {
   return v;
 }
 
+const USAGE = `Usage: xeneon-ctl <command> [options] [--json]
+
+  status                       Full app snapshot (default)
+  get <setting>                Read one display setting (e.g. backlight)
+  set <setting> <value>        Change a display setting
+  kelvin <2500-9500>           Set color temperature
+  blank | unblank              Turn the Edge panel off / on
+  osd <where|key K|...>        On-screen-menu helpers
+  preset list | apply <name>   List or apply presets
+  geometry <full|left-dock|right-dock|ribbon|portrait>  Dashboard layout
+  sonora status | dock <left-dock|right-dock>  Check Sonora / dock it beside the dashboard
+  health summary | report [--format markdown|html|json]
+  photos                       List photos used by the Photo Frame & screensaver
+  markets [refresh]            Show (or refresh) the crypto ticker prices
+  help                         Show this help
+
+Server: ${baseUrl} (override with XENEON_URL or XENEON_PORT)`;
+
 const cmd = cleanArgs[0] || 'status';
 try {
-  if (cmd === 'status') {
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
+    if (wantJson) emit(true, 'help', USAGE); else console.log(USAGE);
+  } else if (cmd === 'status') {
     emit(true, 'status', await req('GET', '/api/status'));
   } else if (cmd === 'get') {
     const key = cleanArgs[1];
+    if (!key) throw new Error('Which setting? e.g. xeneon-ctl get backlight');
     const hw = await req('GET', '/api/hardware/settings');
     const val = Object.hasOwn(hw.readable, key) ? hw.readable[key] : hw.menuOnly[key];
     emit(true, 'get', { setting: key, value: val });
   } else if (cmd === 'set') {
     const key = cleanArgs[1];
+    if (!key || cleanArgs[2] === undefined) throw new Error('Usage: xeneon-ctl set <setting> <value>');
     const val = parseVal(cleanArgs[2]);
     emit(true, 'set', await req('POST', '/api/hardware/settings', { [key]: val }));
   } else if (cmd === 'kelvin') {
@@ -95,8 +117,15 @@ try {
     } else {
       emit(true, 'health summary', await req('GET', '/api/health/summary'));
     }
+  } else if (cmd === 'photos') {
+    emit(true, 'photos', await req('GET', '/api/photos'));
+  } else if (cmd === 'markets') {
+    const desk = cleanArgs[1] === 'refresh'
+      ? await req('POST', '/api/desk/markets', { refresh: true })
+      : (await req('GET', '/api/status')).desk;
+    emit(true, 'markets', desk?.markets ?? null);
   } else {
-    emit(false, cmd, null, 'Usage: xeneon-ctl <status|get|set|kelvin|blank|unblank|osd|preset|geometry|sonora|health> [--json]');
+    emit(false, cmd, null, `Unknown command.\n${USAGE}`);
     process.exitCode = 2;
   }
 } catch (err) {

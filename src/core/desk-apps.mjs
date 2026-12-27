@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { InputError } from './errors.mjs';
 
 export function todayKey(now = new Date()) {
   const y = now.getFullYear();
@@ -164,10 +165,56 @@ export function parseRssOrAtom(xmlText, maxItems = 12) {
 
 export async function fetchCustomRss(url, fetchImpl = fetch) {
   const target = String(url || '').trim();
-  if (!/^https?:\/\//i.test(target)) throw new Error('RSS feed URL must start with http:// or https://');
+  if (!/^https?:\/\//i.test(target)) throw new InputError('RSS feed URL must start with http:// or https://');
   const res = await fetchImpl(target, { signal: AbortSignal.timeout(5000) });
   if (!res.ok) throw new Error(`RSS HTTP ${res.status}`);
   return parseRssOrAtom(await res.text());
+}
+
+export const DEFAULT_MARKET_COINS = Object.freeze(['bitcoin', 'ethereum', 'solana', 'dogecoin']);
+
+/** Normalizes a user list of CoinGecko coin ids ("bitcoin, ethereum") into a safe array. */
+export function normalizeCoinIds(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(/[\s,]+/);
+  const out = [];
+  for (const item of list) {
+    const id = String(item || '').trim().toLowerCase();
+    if (/^[a-z0-9-]{1,40}$/.test(id) && !out.includes(id)) out.push(id);
+  }
+  return out.slice(0, 8);
+}
+
+function downsample(values, points = 42) {
+  const arr = (values || []).filter((v) => Number.isFinite(v));
+  if (arr.length <= points) return arr;
+  const step = arr.length / points;
+  return Array.from({ length: points }, (_, i) => arr[Math.min(arr.length - 1, Math.floor(i * step))]);
+}
+
+/** Live crypto prices with 24h change and a 7-day sparkline (CoinGecko public API, no key). */
+export async function fetchMarkets(coinIds = DEFAULT_MARKET_COINS, fetchImpl = fetch) {
+  const ids = normalizeCoinIds(coinIds);
+  if (!ids.length) return [];
+  const url = `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=${encodeURIComponent(ids.join(','))}&sparkline=true&price_change_percentage=24h`;
+  const res = await fetchImpl(url, { signal: AbortSignal.timeout(8000) });
+  if (res.status === 429) throw new Error('Price service is busy — will retry shortly');
+  if (!res.ok) throw new Error(`Prices HTTP ${res.status}`);
+  const json = await res.json();
+  if (!Array.isArray(json)) throw new Error('Unexpected price data');
+  const order = new Map(ids.map((id, i) => [id, i]));
+  return json
+    .map((c) => ({
+      id: String(c.id || ''),
+      symbol: String(c.symbol || '').toUpperCase().slice(0, 8),
+      name: String(c.name || c.id || '').slice(0, 24),
+      price: Number(c.current_price),
+      changePct: Number.isFinite(Number(c.price_change_percentage_24h)) ? Number(c.price_change_percentage_24h) : null,
+      high24: Number.isFinite(Number(c.high_24h)) ? Number(c.high_24h) : null,
+      low24: Number.isFinite(Number(c.low_24h)) ? Number(c.low_24h) : null,
+      spark: downsample(c.sparkline_in_7d?.price),
+    }))
+    .filter((c) => c.id && Number.isFinite(c.price))
+    .sort((a, b) => (order.get(a.id) ?? 99) - (order.get(b.id) ?? 99));
 }
 
 function slugify(name, fallback = 'counter') {
@@ -179,7 +226,7 @@ function defaultState(now = new Date()) {
   const day = todayKey(now);
   return {
     todos: [
-      { id: 'td-1', text: 'Tap ✦ Apps in the left rail to browse all 28 widgets', done: false, pinned: true, createdAt: now.toISOString() },
+      { id: 'td-1', text: 'Tap ✦ Apps in the left rail to browse every widget', done: false, pinned: true, createdAt: now.toISOString() },
       { id: 'td-2', text: 'Try the World page time-zone slider or Lounge focus sounds', done: false, pinned: false, createdAt: now.toISOString() },
       { id: 'td-3', text: 'Add your city or calendar in Control Center → Settings', done: false, pinned: false, createdAt: now.toISOString() },
     ],
@@ -204,8 +251,14 @@ function defaultState(now = new Date()) {
     localEvents: [],
     arcade: { breakerBest: 0, reflexBestMs: null },
     feedConfig: { activeTab: 'steam', customRssUrl: '' },
+    countdowns: [
+      { id: 'cd-newyear', label: 'New Year', icon: '🎆', date: `${now.getFullYear() + 1}-01-01` },
+    ],
+    marketConfig: { coins: [...DEFAULT_MARKET_COINS] },
   };
 }
+
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 function makeId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -226,6 +279,7 @@ export class DeskAppsManager {
       hn: { items: [], error: null, fetchedAt: null },
       rss: { items: [], error: null, fetchedAt: null },
     };
+    this.markets = { items: [], error: null, fetchedAt: null };
     this._load();
     this._rolloverHabitsIfNeeded();
     this._syncAllCounterFiles();
@@ -245,6 +299,10 @@ export class DeskAppsManager {
           localEvents: Array.isArray(saved.localEvents) ? saved.localEvents : [],
           arcade: { ...def.arcade, ...(saved.arcade || {}) },
           feedConfig: { ...def.feedConfig, ...(saved.feedConfig || {}) },
+          countdowns: Array.isArray(saved.countdowns) ? saved.countdowns.filter((c) => c && ISO_DAY.test(c.date)) : def.countdowns,
+          marketConfig: {
+            coins: saved.marketConfig?.coins ? normalizeCoinIds(saved.marketConfig.coins) : def.marketConfig.coins,
+          },
         };
       }
     } catch {
@@ -297,6 +355,7 @@ export class DeskAppsManager {
       airQuality: this.airQuality ? { ...this.airQuality } : null,
       airQualityError: this.airQualityError,
       feeds: structuredClone(this.feeds),
+      markets: structuredClone(this.markets),
       countersDir: this.countersDir,
     };
   }
@@ -305,7 +364,7 @@ export class DeskAppsManager {
     const action = String(body.action || '');
     if (action === 'add') {
       const text = String(body.text || '').trim().slice(0, 140);
-      if (!text) throw new Error('Task text required');
+      if (!text) throw new InputError('Task text required');
       this.state.todos.unshift({
         id: makeId('td'),
         text,
@@ -325,7 +384,7 @@ export class DeskAppsManager {
     } else if (action === 'clear-done') {
       this.state.todos = this.state.todos.filter((t) => !t.done);
     } else {
-      throw new Error(`Unknown todo action "${action}"`);
+      throw new InputError(`Unknown todo action "${action}"`);
     }
     this._save();
     return this.getSnapshot();
@@ -350,7 +409,7 @@ export class DeskAppsManager {
       }
     } else if (action === 'add') {
       const label = String(body.label || '').trim().slice(0, 20);
-      if (!label) throw new Error('Habit label required');
+      if (!label) throw new InputError('Habit label required');
       this.state.habits.push({
         id: makeId('hb'),
         label,
@@ -363,7 +422,7 @@ export class DeskAppsManager {
     } else if (action === 'delete') {
       this.state.habits = this.state.habits.filter((x) => x.id !== body.id);
     } else {
-      throw new Error(`Unknown habit action "${action}"`);
+      throw new InputError(`Unknown habit action "${action}"`);
     }
     this._save();
     return this.getSnapshot();
@@ -374,7 +433,7 @@ export class DeskAppsManager {
     if (action === 'add') {
       const label = String(body.label || '').trim().slice(0, 32);
       const text = String(body.text || '').slice(0, 2000);
-      if (!label || !text) throw new Error('Snippet label and text are required');
+      if (!label || !text) throw new InputError('Snippet label and text are required');
       this.state.snippets.push({
         id: makeId('sn'),
         label,
@@ -392,7 +451,7 @@ export class DeskAppsManager {
     } else if (action === 'delete') {
       this.state.snippets = this.state.snippets.filter((x) => x.id !== body.id);
     } else {
-      throw new Error(`Unknown snippet action "${action}"`);
+      throw new InputError(`Unknown snippet action "${action}"`);
     }
     this._save();
     return this.getSnapshot();
@@ -415,7 +474,7 @@ export class DeskAppsManager {
       }
     } else if (action === 'add') {
       const label = String(body.label || '').trim().slice(0, 24);
-      if (!label) throw new Error('Counter label required');
+      if (!label) throw new InputError('Counter label required');
       const existing = new Set(this.state.counters.map((c) => c.slug));
       let slug = slugify(label);
       if (existing.has(slug)) slug = `${slug}-${this.state.counters.length + 1}`;
@@ -434,7 +493,7 @@ export class DeskAppsManager {
     } else if (action === 'delete') {
       this.state.counters = this.state.counters.filter((x) => x.id !== body.id);
     } else {
-      throw new Error(`Unknown counter action "${action}"`);
+      throw new InputError(`Unknown counter action "${action}"`);
     }
     this._save();
     return this.getSnapshot();
@@ -444,11 +503,11 @@ export class DeskAppsManager {
     const action = String(body.action || '');
     if (action === 'add') {
       const summary = String(body.summary || '').trim().slice(0, 80);
-      if (!summary) throw new Error('Reminder text required');
+      if (!summary) throw new InputError('Reminder text required');
       let start;
       if (body.startIso) {
         start = new Date(body.startIso);
-        if (Number.isNaN(start.getTime())) throw new Error('Invalid start date');
+        if (Number.isNaN(start.getTime())) throw new InputError('Invalid start date');
       } else if (/^\d{1,2}:\d{2}$/.test(String(body.time || ''))) {
         const [hh, mm] = String(body.time).split(':').map(Number);
         const now = this.nowFn();
@@ -468,7 +527,7 @@ export class DeskAppsManager {
     } else if (action === 'delete') {
       this.state.localEvents = this.state.localEvents.filter((e) => e.id !== body.id);
     } else {
-      throw new Error(`Unknown event action "${action}"`);
+      throw new InputError(`Unknown event action "${action}"`);
     }
     this._save();
     return this.getSnapshot();
@@ -477,7 +536,7 @@ export class DeskAppsManager {
   recordScore(body = {}) {
     const game = String(body.game || '');
     const score = Math.round(Number(body.score));
-    if (!Number.isFinite(score)) throw new Error('Numeric score required');
+    if (!Number.isFinite(score)) throw new InputError('Numeric score required');
     if (game === 'breaker') {
       if (score > (this.state.arcade.breakerBest || 0)) this.state.arcade.breakerBest = score;
     } else if (game === 'reflex') {
@@ -486,7 +545,7 @@ export class DeskAppsManager {
         if (cur === null || score < cur) this.state.arcade.reflexBestMs = score;
       }
     } else {
-      throw new Error(`Unknown game "${game}"`);
+      throw new InputError(`Unknown game "${game}"`);
     }
     this._save();
     return this.getSnapshot();
@@ -498,12 +557,50 @@ export class DeskAppsManager {
     }
     if (body.customRssUrl !== undefined) {
       const url = String(body.customRssUrl || '').trim();
-      if (url && !/^https?:\/\//i.test(url)) throw new Error('RSS feed URL must start with http:// or https://');
+      if (url && !/^https?:\/\//i.test(url)) throw new InputError('RSS feed URL must start with http:// or https://');
       this.state.feedConfig.customRssUrl = url;
       if (!url) this.feeds.rss = { items: [], error: null, fetchedAt: null };
     }
     this._save();
     return this.getSnapshot();
+  }
+
+  mutateCountdowns(body = {}) {
+    const action = String(body.action || '');
+    if (action === 'add') {
+      const label = String(body.label || '').trim().slice(0, 28);
+      const date = String(body.date || '').trim();
+      if (!label) throw new InputError('Countdown name required');
+      if (!ISO_DAY.test(date) || Number.isNaN(new Date(`${date}T00:00`).getTime())) throw new InputError('Pick a valid date');
+      this.state.countdowns.push({ id: makeId('cd'), label, icon: String(body.icon || '📅').slice(0, 4), date });
+      this.state.countdowns.sort((a, b) => a.date.localeCompare(b.date));
+      this.state.countdowns = this.state.countdowns.slice(0, 12);
+    } else if (action === 'delete') {
+      this.state.countdowns = this.state.countdowns.filter((c) => c.id !== body.id);
+    } else {
+      throw new InputError(`Unknown countdown action "${action}"`);
+    }
+    this._save();
+    return this.getSnapshot();
+  }
+
+  updateMarketConfig(body = {}) {
+    if (body.coins !== undefined) {
+      const coins = normalizeCoinIds(body.coins);
+      if (!coins.length) throw new InputError('Add at least one CoinGecko coin id (e.g. bitcoin)');
+      this.state.marketConfig.coins = coins;
+      this._save();
+    }
+    return this.getSnapshot();
+  }
+
+  async refreshMarkets() {
+    try {
+      this.markets = { items: await fetchMarkets(this.state.marketConfig.coins, this.fetchImpl), error: null, fetchedAt: this.nowFn().toISOString() };
+    } catch (e) {
+      this.markets = { ...this.markets, error: e.message, fetchedAt: this.nowFn().toISOString() };
+    }
+    return structuredClone(this.markets);
   }
 
   async refreshAirQuality(lat, lon) {
