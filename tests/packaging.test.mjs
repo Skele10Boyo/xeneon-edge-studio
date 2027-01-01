@@ -79,11 +79,14 @@ test('Windows build never needs winCodeSign and ships native scripts unpacked', 
   const targets = b.win.target.map((t) => t.target).sort();
   assert.deepEqual(targets, ['nsis', 'portable']);
   assert.equal(b.nsis.perMachine, false, 'installer must not need admin rights');
+  assert.equal(b.electronFuses.runAsNode, false, 'electronFuses should disable runAsNode');
+  assert.ok(!b.files.includes('docs/**/*'), 'unused docs should not ship inside app.asar');
+  assert.ok(!b.files.includes('bin/**/*'), 'unused CLI should not ship inside app.asar');
   assert.equal(Object.keys(PKG.dependencies || {}).length, 0, 'runtime stays dependency-free');
 });
 
 test('Windows scripts are plain ASCII with CRLF line endings', () => {
-  const files = ['Build-Windows-Portable.bat', 'Launch-Edge-Studio.bat', 'xeneon-ctl.cmd', 'src/native/win-xeneon-daemon.ps1', 'src/native/repair-win11-touch-mapping.ps1'];
+  const files = ['Build-Windows-Portable.bat', 'Launch-Edge-Studio.bat', 'xeneon-ctl.cmd', 'build/installer.nsh', 'src/native/win-xeneon-daemon.ps1', 'src/native/repair-win11-touch-mapping.ps1'];
   for (const f of files) {
     const buf = fs.readFileSync(path.join(ROOT, f));
     assert.ok(!buf.some((byte) => byte > 0x7f), `${f} has non-ASCII bytes (garbled in cmd / PowerShell 5.1)`);

@@ -1,5 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJsonAtomic, readJsonSafe } from './json-store.mjs';
+import { normalizeTile } from './macro-runner.mjs';
+import { InputError } from './errors.mjs';
 
 /**
  * Time-of-day automation: e.g. "21:30 every day → Night preset" or
@@ -15,17 +18,18 @@ export const DEFAULT_SCHEDULE = Object.freeze([
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
 export function validateRule(rule) {
-  if (!rule || typeof rule !== 'object') throw new Error('Rule must be an object');
-  if (!TIME_RE.test(String(rule.time || ''))) throw new Error(`Invalid time "${rule.time}" (use HH:MM, 24h)`);
+  if (!rule || typeof rule !== 'object') throw new InputError('Rule must be an object');
+  if (!TIME_RE.test(String(rule.time || ''))) throw new InputError(`Invalid time "${rule.time}" (use HH:MM, 24h)`);
   const days = Array.isArray(rule.days) ? rule.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6) : [];
-  if (!rule.action?.type) throw new Error('Rule needs an action');
+  if (!rule.action?.type) throw new InputError('Rule needs an action');
+  const action = normalizeTile({ action: rule.action }).action;
   return {
     id: String(rule.id || `rule-${Math.random().toString(36).slice(2, 8)}`),
     label: String(rule.label || rule.time).slice(0, 60),
     time: rule.time,
     days: [...new Set(days)].sort(),
     enabled: rule.enabled !== false,
-    action: rule.action,
+    action,
   };
 }
 
@@ -43,7 +47,7 @@ export class Scheduler {
   _load() {
     if (!this.file) return;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const parsed = readJsonSafe(this.file, undefined);
       if (Array.isArray(parsed)) this.rules = parsed.map(validateRule);
     } catch {
       // defaults
@@ -53,8 +57,7 @@ export class Scheduler {
   _save() {
     if (!this.file) return;
     try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file, JSON.stringify(this.rules, null, 2));
+      writeJsonAtomic(this.file, this.rules);
     } catch {
       // non-fatal
     }
@@ -65,7 +68,7 @@ export class Scheduler {
   }
 
   setRules(rules) {
-    if (!Array.isArray(rules)) throw new Error('Rules must be an array');
+    if (!Array.isArray(rules)) throw new InputError('Rules must be an array');
     this.rules = rules.slice(0, 50).map(validateRule);
     this._save();
     return this.list();

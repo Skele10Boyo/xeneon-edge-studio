@@ -6,7 +6,7 @@
 #>
 param(
   [switch]$DryRun,
-  [string]$BackupDir = (Join-Path $env:APPDATA 'EdgeStudio\backups')
+  [string]$BackupDir = (Join-Path $env:APPDATA 'Edge Studio\backups')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,17 +40,26 @@ if (-not $IsAdmin) {
 New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
 $Stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
 $BackupFile = Join-Path $BackupDir "Digimon-backup-$Stamp.reg"
-reg.exe export "HKLM\SOFTWARE\Microsoft\Wisp\Pen\Digimon" "$BackupFile" /y | Out-Null
-Write-Host "Backed up registry to: $BackupFile"
+if (Test-Path $DigimonKey) {
+  reg.exe export "HKLM\SOFTWARE\Microsoft\Wisp\Pen\Digimon" "$BackupFile" /y | Out-Null
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $BackupFile) -or (Get-Item $BackupFile).Length -le 0) {
+    throw "Registry backup failed; aborting without modifying Digimon."
+  }
+  Write-Host "Backed up registry to: $BackupFile"
+} else {
+  New-Item -Path $DigimonKey -Force | Out-Null
+  Write-Host "Created Digimon registry key (no prior key to back up)."
+}
 
-# Bind existing Digimon touch entry matching 27C0/0859 or create the standard 20- entry
+# Bind existing Digimon touch entry matching 27C0/0859 or create a HID device interface entry
 $Props = Get-ItemProperty -Path $DigimonKey
 $EntryName = $null
 foreach ($p in $Props.PSObject.Properties) {
   if ($p.Name -match '27C0' -or $p.Name -match '0859') { $EntryName = $p.Name; break }
 }
 if (-not $EntryName) {
-  $EntryName = "20-$($TouchDevice.InstanceId)"
+  $InterfaceId = $TouchDevice.InstanceId.ToLowerInvariant() -replace '\\', '#'
+  $EntryName = "20-\\?\$InterfaceId#{4d1e55b2-f16f-11cf-88cb-001111000030}"
 }
 Set-ItemProperty -Path $DigimonKey -Name $EntryName -Value $EdgeMonitor.InstanceId -Type String
 Write-Host "Bound $EntryName -> $($EdgeMonitor.InstanceId)"

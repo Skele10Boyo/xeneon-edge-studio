@@ -231,9 +231,14 @@ export class HealthMonitor extends EventEmitter {
     });
     if (this.history.length > this.historyCapacity) this.history.shift();
 
-    if (this.historyFile && this.history.length % 10 === 0) {
+    this._sinceFlush = (this._sinceFlush || 0) + 1;
+    if (this.historyFile && this._sinceFlush >= 10) {
+      this._sinceFlush = 0;
       try {
         fs.mkdirSync(path.dirname(this.historyFile), { recursive: true });
+        if (fs.existsSync(this.historyFile) && fs.statSync(this.historyFile).size > 5 * 1024 * 1024) {
+          fs.renameSync(this.historyFile, `${this.historyFile}.1`);
+        }
         fs.appendFileSync(this.historyFile, `${JSON.stringify(this.history[this.history.length - 1])}\n`);
       } catch {
         // Non-fatal

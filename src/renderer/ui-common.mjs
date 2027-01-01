@@ -81,6 +81,65 @@ export function fmtUsd(v) {
   return `$${n.toPrecision(3)}`;
 }
 
+/** Returns `v` when it is a `#rrggbb` colour, otherwise `fallback` (safe to append a 2-digit alpha). */
+export function safeHex(v, fallback = '#f59e0b') {
+  const s = String(v ?? '').trim();
+  return /^#[0-9a-f]{6}$/i.test(s) ? s : fallback;
+}
+
+/**
+ * Theme colours read once per theme change (reading computed styles every animation frame is costly).
+ * Call `refreshThemeColors()` after the theme changes; canvases read `themeColors`.
+ */
+export const themeColors = { accent: '#f59e0b', accent2: '#38bdf8', text: '#e5e7eb', muted: '#94a3b8', card: '#111827' };
+export function refreshThemeColors() {
+  const cs = getComputedStyle(document.body);
+  themeColors.accent = safeHex(cs.getPropertyValue('--accent'), '#f59e0b');
+  themeColors.accent2 = safeHex(cs.getPropertyValue('--accent-2'), '#38bdf8');
+  themeColors.text = cs.getPropertyValue('--text').trim() || '#e5e7eb';
+  themeColors.muted = cs.getPropertyValue('--muted').trim() || '#94a3b8';
+  themeColors.card = cs.getPropertyValue('--card').trim() || '#111827';
+  themeColors.version = (themeColors.version || 0) + 1;
+  return themeColors;
+}
+
+/**
+ * Two-tap confirm for destructive buttons: the first tap turns the button into "Sure?" for 3 s,
+ * the second tap (within that time) returns true. Fires a `confirm-armed` event on document so the
+ * dashboard can pause background redraws while the user decides.
+ */
+export function confirmTap(btn, label = 'Sure?') {
+  if (!btn) return true;
+  if (btn.dataset.armed === '1') {
+    clearTimeout(btn._confirmT);
+    delete btn.dataset.armed;
+    return true;
+  }
+  btn.dataset.armed = '1';
+  btn.dataset.origText = btn.textContent;
+  btn.textContent = label;
+  btn.classList.add('armed');
+  document.dispatchEvent(new CustomEvent('confirm-armed'));
+  btn._confirmT = setTimeout(() => {
+    delete btn.dataset.armed;
+    btn.textContent = btn.dataset.origText ?? btn.textContent;
+    btn.classList.remove('armed');
+  }, 3000);
+  return false;
+}
+
+/** Downloads a Blob as a file and frees its object URL afterwards. */
+export function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
 /** Whole days from today until an ISO `YYYY-MM-DD` date (negative when past). */
 export function daysUntil(isoDay, now = new Date()) {
   const target = new Date(`${isoDay}T00:00:00`);

@@ -13,10 +13,10 @@ export const RESERVED_BY_SONORA = Object.freeze({
 export const APP_DEFAULTS = Object.freeze({
   port: 47890,
   hotkeys: Object.freeze({
-    toggleCockpit: 'CommandOrControl+Alt+X',
-    cyclePreset: 'CommandOrControl+Alt+P',
-    emergencyBlank: 'CommandOrControl+Alt+B',
-    toggleTouchLock: 'CommandOrControl+Alt+L',
+    toggleCockpit: 'CommandOrControl+Alt+Shift+X',
+    cyclePreset: 'CommandOrControl+Alt+Shift+P',
+    emergencyBlank: 'CommandOrControl+Alt+Shift+B',
+    toggleTouchLock: 'CommandOrControl+Alt+Shift+L',
   }),
 });
 

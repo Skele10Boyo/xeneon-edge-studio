@@ -1,5 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJsonAtomic } from './json-store.mjs';
+import { InputError } from './errors.mjs';
+
+const SLUG_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 
 /**
  * Custom HTML/CSS/JS Widget SDK + .icuewidget compatibility shim loader.
@@ -46,14 +50,14 @@ export class CustomWidgetLoader {
   _loadAll() {
     if (!this.widgetsDir || !fs.existsSync(this.widgetsDir)) return;
     for (const entry of fs.readdirSync(this.widgetsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || !SLUG_RE.test(entry.name)) continue;
       const metaPath = path.join(this.widgetsDir, entry.name, 'manifest.json');
       const htmlPath = path.join(this.widgetsDir, entry.name, 'index.html');
       if (fs.existsSync(metaPath) && fs.existsSync(htmlPath)) {
         try {
           const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
           const html = fs.readFileSync(htmlPath, 'utf8');
-          this.widgets.set(meta.id || entry.name, { ...meta, html });
+          this.widgets.set(entry.name, { ...meta, id: entry.name, html });
         } catch {
           // Skip corrupt widget
         }
@@ -66,8 +70,13 @@ export class CustomWidgetLoader {
   }
 
   createWidget({ id, name, type = 'native', description = '', html, css = '', js = '' }) {
-    const slug = String(id || name || '').trim().toLowerCase().replace(/[^a-z0-9-_]+/g, '-');
-    if (!slug) throw new Error('Widget id or name is required');
+    const slug = String(id || name || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .slice(0, 64);
+    if (!SLUG_RE.test(slug)) throw new InputError('Widget id or name is required');
     const doc = html?.includes('<html')
       ? html
       : `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0;background:transparent;color:#e6edf7;font-family:Inter,Segoe UI,sans-serif;padding:12px;}${css}</style></head><body>${html || '<div id="app">Custom Widget</div>'}<script>${js}</script></body></html>`;
@@ -83,23 +92,30 @@ export class CustomWidgetLoader {
     this.widgets.set(slug, widget);
 
     if (this.widgetsDir) {
-      const dir = path.join(this.widgetsDir, slug);
+      const base = path.resolve(this.widgetsDir);
+      const dir = path.resolve(base, slug);
+      if (path.dirname(dir) !== base) throw new InputError('Invalid widget id');
       fs.mkdirSync(dir, { recursive: true });
       const { html: rawHtml, ...meta } = widget;
-      fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(meta, null, 2));
-      fs.writeFileSync(path.join(dir, 'index.html'), rawHtml);
+      writeJsonAtomic(path.join(dir, 'manifest.json'), meta);
+      const htmlTmp = path.join(dir, `index.html.${process.pid}.tmp`);
+      fs.writeFileSync(htmlTmp, rawHtml);
+      fs.renameSync(htmlTmp, path.join(dir, 'index.html'));
     }
     return { ...widget, html: undefined, sizeBytes: Buffer.byteLength(doc) };
   }
 
   deleteWidget(id) {
-    if (!this.widgets.has(id)) throw new Error(`Custom widget '${id}' not found`);
-    this.widgets.delete(id);
+    const key = String(id || '');
+    if (!SLUG_RE.test(key) || !this.widgets.has(key)) throw new InputError(`Custom widget '${key}' not found`, 404);
     if (this.widgetsDir) {
-      const dir = path.join(this.widgetsDir, id);
+      const base = path.resolve(this.widgetsDir);
+      const dir = path.resolve(base, key);
+      if (path.dirname(dir) !== base) throw new InputError('Invalid widget id');
       if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
     }
-    return { deleted: id };
+    this.widgets.delete(key);
+    return { deleted: key };
   }
 
   getRenderedHtml(id) {

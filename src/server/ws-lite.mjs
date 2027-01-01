@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
 const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_FRAME_BYTES = 1024 * 1024;
 
 export class WsLiteClient extends EventEmitter {
   constructor(socket) {
@@ -63,6 +64,11 @@ export class WsLiteClient extends EventEmitter {
   }
 
   _onData(chunk) {
+    if (this.buf.length + chunk.length > MAX_FRAME_BYTES + 64) {
+      this.close();
+      this.socket.destroy();
+      return;
+    }
     this.buf = Buffer.concat([this.buf, chunk]);
     while (this.buf.length >= 2) {
       const b0 = this.buf[0];
@@ -71,6 +77,12 @@ export class WsLiteClient extends EventEmitter {
       const masked = Boolean(b1 & 0x80);
       let payloadLen = b1 & 0x7f;
       let offset = 2;
+
+      if (!masked) {
+        this.close();
+        this.socket.destroy();
+        return;
+      }
 
       if (payloadLen === 126) {
         if (this.buf.length < 4) return;
@@ -82,23 +94,32 @@ export class WsLiteClient extends EventEmitter {
         offset = 10;
       }
 
-      const maskLen = masked ? 4 : 0;
+      if (payloadLen > MAX_FRAME_BYTES || payloadLen < 0 || !Number.isFinite(payloadLen)) {
+        this.close();
+        this.socket.destroy();
+        return;
+      }
+
+      const maskLen = 4;
       if (this.buf.length < offset + maskLen + payloadLen) return;
 
-      const mask = masked ? this.buf.subarray(offset, offset + 4) : null;
+      const mask = this.buf.subarray(offset, offset + 4);
       const payload = Buffer.from(this.buf.subarray(offset + maskLen, offset + maskLen + payloadLen));
       this.buf = this.buf.subarray(offset + maskLen + payloadLen);
 
-      if (masked && mask) {
-        for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
-      }
+      for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
 
       if (opcode === 0x08) {
         this.close();
         return;
       }
       if (opcode === 0x09) {
-        // Ping -> Pong
+        // Ping -> Pong (RFC 6455 control frames must be <= 125 bytes)
+        if (payload.length > 125) {
+          this.close();
+          this.socket.destroy();
+          return;
+        }
         try { this.socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload])); } catch {}
         continue;
       }

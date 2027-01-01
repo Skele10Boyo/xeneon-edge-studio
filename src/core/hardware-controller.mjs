@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { writeJsonAtomic, readJsonSafe } from './json-store.mjs';
 
 import {
   HID_CONSTANTS,
@@ -20,7 +21,7 @@ import {
   parseHidFirmwareReply,
   parseHidAngleReply,
 } from './frame-gate.mjs';
-import { kelvinToRgbGains, estimateKelvinFromRgb } from './kelvin-rgb.mjs';
+import { kelvinToRgbGains, estimateKelvinFromRgb, MIN_KELVIN, MAX_KELVIN } from './kelvin-rgb.mjs';
 import {
   OPEN_KEYS,
   CLOSE_KEYS,
@@ -72,6 +73,7 @@ export class HardwareController extends EventEmitter {
       blankAfterSec: 0,
     };
     this._idleState = 'active'; // active | dimmed | blanked
+    this._manualBlank = false;
     this._savedBacklight = null;
     this.autoRotateEnabled = false;
     this.lastAngle = { angleCode: 0, degrees: 0, orientation: 'landscape' };
@@ -80,7 +82,7 @@ export class HardwareController extends EventEmitter {
   _loadRemembered() {
     if (!this.rememberedFile) return;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.rememberedFile, 'utf8'));
+      const parsed = readJsonSafe(this.rememberedFile, undefined);
       for (const s of MENU_ONLY_SETTINGS) {
         if (Object.hasOwn(parsed, s.name)) this.remembered[s.name] = parsed[s.name];
       }
@@ -92,8 +94,7 @@ export class HardwareController extends EventEmitter {
   _saveRemembered() {
     if (!this.rememberedFile) return;
     try {
-      fs.mkdirSync(path.dirname(this.rememberedFile), { recursive: true });
-      fs.writeFileSync(this.rememberedFile, JSON.stringify(this.remembered, null, 2));
+      writeJsonAtomic(this.rememberedFile, this.remembered);
     } catch {
       // Non-fatal
     }
@@ -326,7 +327,12 @@ export class HardwareController extends EventEmitter {
 
   async setKelvin(kelvin, maxGain = 255) {
     return this._enqueue(async () => {
-      const gains = kelvinToRgbGains(kelvin, maxGain);
+      const rawK = Number(kelvin);
+      if (kelvin === '' || kelvin === null || kelvin === undefined || !Number.isFinite(rawK)) {
+        throw new SafetyRefusedError(`Invalid kelvin value '${kelvin}'`, 'INVALID_KELVIN');
+      }
+      const clampedK = Math.round(Math.max(MIN_KELVIN, Math.min(MAX_KELVIN, rawK)));
+      const gains = kelvinToRgbGains(clampedK, maxGain);
       const currentPreset = await this.bridge.readVcp(VCP_CODES.COLOR_PRESET);
       let promotedToUserPreset = false;
       if (currentPreset.current !== COLOR_PRESETS.user) {
@@ -339,7 +345,7 @@ export class HardwareController extends EventEmitter {
       const after = await this._readAllReadableUnsafe();
       const verified = after.red === gains.red && after.green === gains.green && after.blue === gains.blue;
       const result = {
-        kelvin: Math.round(Number(kelvin)),
+        kelvin: clampedK,
         gains,
         readback: { red: after.red, green: after.green, blue: after.blue },
         promotedToUserPreset,
@@ -355,6 +361,15 @@ export class HardwareController extends EventEmitter {
       const results = [];
       // Deterministic order: preset first, then backlight/contrast/brightness/sharpness/language, then RGB/kelvin, then menu-only
       const entries = Object.entries(settingsObj).filter(([, v]) => v !== undefined && v !== null);
+      for (const [k, v] of entries) {
+        if (k === 'kelvin') {
+          if (v === '' || !Number.isFinite(Number(v))) {
+            throw new SafetyRefusedError(`Invalid kelvin value '${v}'`, 'INVALID_KELVIN');
+          }
+        } else if (!Object.hasOwn(READABLE_SETTINGS, k) && !Object.hasOwn(MENU_ONLY_MAP, k)) {
+          throw new SafetyRefusedError(`Unknown setting '${k}'`, 'UNKNOWN_SETTING');
+        }
+      }
       const priority = (k) => {
         if (k === 'preset') return 0;
         if (Object.hasOwn(READABLE_SETTINGS, k) && !READABLE_SETTINGS[k].requiresUserPreset) return 1;
@@ -366,7 +381,7 @@ export class HardwareController extends EventEmitter {
 
       for (const [k, v] of entries) {
         if (k === 'kelvin') {
-          const gains = kelvinToRgbGains(v);
+          const gains = kelvinToRgbGains(Math.round(Math.max(MIN_KELVIN, Math.min(MAX_KELVIN, Number(v)))));
           await this._setReadableUnsafe('preset', 'user');
           for (const ch of ['red', 'green', 'blue']) {
             results.push(await this._setReadableUnsafe(ch, gains[ch]));
@@ -387,6 +402,7 @@ export class HardwareController extends EventEmitter {
       const code = mode === 'off' ? POWER_MODES.off : POWER_MODES.standby;
       await this.bridge.writeVcp(VCP_CODES.POWER_MODE, code);
       this._idleState = 'blanked';
+      this._manualBlank = true;
       this.emit('change', { setting: 'powerMode', value: mode });
       return { ok: true, powerMode: mode, code };
     });
@@ -396,6 +412,7 @@ export class HardwareController extends EventEmitter {
     return this._enqueue(async () => {
       await this.bridge.writeVcp(VCP_CODES.POWER_MODE, POWER_MODES.on);
       this._idleState = 'active';
+      this._manualBlank = false;
       this.emit('change', { setting: 'powerMode', value: 'on' });
       return { ok: true, powerMode: 'on', code: POWER_MODES.on };
     });
@@ -457,7 +474,7 @@ export class HardwareController extends EventEmitter {
 
   async onActivity(idleMs) {
     const p = this.idlePolicy;
-    if (!p.enabled) return { action: 'none', state: this._idleState };
+    if (!p.enabled || this._manualBlank) return { action: 'none', state: this._idleState };
     const idleSec = idleMs / 1000;
 
     if (p.blankAfterSec > 0 && idleSec >= p.blankAfterSec) {

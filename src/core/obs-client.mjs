@@ -33,6 +33,7 @@ export class ObsWebSocketClient extends EventEmitter {
     this._pending = new Map();
     this._reconnectTimer = null;
     this._statusTimer = null;
+    this._gen = 0;
     this.state = this._emptyState();
   }
 
@@ -82,6 +83,16 @@ export class ObsWebSocketClient extends EventEmitter {
       return Promise.reject(new Error(this.state.error));
     }
     clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
+    this._stopStatusPolling();
+    const prev = this.ws;
+    this.ws = null;
+    if (prev) {
+      prev.onclose = null;
+      prev.onmessage = null;
+      try { prev.close(); } catch {}
+    }
+    const gen = ++this._gen;
     this._setState({ status: 'connecting', error: null });
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -101,14 +112,17 @@ export class ObsWebSocketClient extends EventEmitter {
       }
       this.ws = ws;
       const connectTimer = setTimeout(() => {
+        if (gen !== this._gen) return;
         if (!settled) {
           try { ws.close(); } catch {}
           this._setState({ status: 'error', error: 'Timed out connecting to OBS' });
           done(new Error('Timed out connecting to OBS'));
         }
       }, this.requestTimeoutMs + 1000);
+      connectTimer.unref?.();
 
       ws.onmessage = async (ev) => {
+        if (gen !== this._gen) { clearTimeout(connectTimer); return; }
         let msg;
         try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')); } catch { return; }
         if (msg.op === OP.HELLO) {
@@ -130,7 +144,7 @@ export class ObsWebSocketClient extends EventEmitter {
           clearTimeout(connectTimer);
           this._setState({ status: 'connected', error: null });
           try { await this.refresh(); } catch {}
-          this._startStatusPolling();
+          if (gen === this._gen) this._startStatusPolling();
           done();
         } else if (msg.op === OP.RESPONSE) {
           const p = this._pending.get(msg.d?.requestId);
@@ -146,6 +160,10 @@ export class ObsWebSocketClient extends EventEmitter {
       ws.onerror = () => {};
       ws.onclose = (ev) => {
         clearTimeout(connectTimer);
+        if (gen !== this._gen) {
+          if (!settled) done(new Error('OBS connection superseded'));
+          return;
+        }
         this._stopStatusPolling();
         for (const [, p] of this._pending) { clearTimeout(p.timer); p.reject(new Error('OBS connection closed')); }
         this._pending.clear();
@@ -161,12 +179,15 @@ export class ObsWebSocketClient extends EventEmitter {
   }
 
   disconnect() {
+    this._gen += 1;
     clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
     this._stopStatusPolling();
     const ws = this.ws;
     this.ws = null;
     if (ws) {
       ws.onclose = null;
+      ws.onmessage = null;
       try { ws.close(); } catch {}
     }
     for (const [, p] of this._pending) { clearTimeout(p.timer); p.reject(new Error('Disconnected')); }

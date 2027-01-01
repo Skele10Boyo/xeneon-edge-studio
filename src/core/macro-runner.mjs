@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { writeJsonAtomic, readJsonSafe } from './json-store.mjs';
+import { InputError } from './errors.mjs';
 
 export const DEFAULT_MACRO_PAGES = Object.freeze([
   {
@@ -55,13 +57,13 @@ export const SYSTEM_COMMANDS = Object.freeze({
 const URL_RE = /^(https?:\/\/|steam:\/\/|discord:\/\/|spotify:|ms-settings:)/i;
 
 export function normalizeTile(tile, idx = 0) {
-  if (!tile || typeof tile !== 'object') throw new Error('Tile must be an object');
+  if (!tile || typeof tile !== 'object') throw new InputError('Tile must be an object');
   const type = tile.action?.type;
-  if (!MACRO_ACTION_TYPES.some((t) => t.type === type)) throw new Error(`Unknown action type "${type}"`);
-  if (type === 'system' && !SYSTEM_COMMANDS[tile.action.command]) throw new Error(`Unknown Windows action "${tile.action.command}"`);
-  if (type === 'url' && !URL_RE.test(String(tile.action.url || ''))) throw new Error('URL must start with http(s)://, steam://, discord://, spotify: or ms-settings:');
-  if (type === 'launch' && !String(tile.action.path || '').trim()) throw new Error('Launch action needs a path');
-  if (type === 'webhook' && !/^https?:\/\//i.test(String(tile.action.url || ''))) throw new Error('Webhook URL must start with http:// or https://');
+  if (!MACRO_ACTION_TYPES.some((t) => t.type === type)) throw new InputError(`Unknown action type "${type}"`);
+  if (type === 'system' && !SYSTEM_COMMANDS[tile.action.command]) throw new InputError(`Unknown Windows action "${tile.action.command}"`);
+  if (type === 'url' && !URL_RE.test(String(tile.action.url || ''))) throw new InputError('URL must start with http(s)://, steam://, discord://, spotify: or ms-settings:');
+  if (type === 'launch' && !String(tile.action.path || '').trim()) throw new InputError('Launch action needs a path');
+  if (type === 'webhook' && !/^https?:\/\//i.test(String(tile.action.url || ''))) throw new InputError('Webhook URL must start with http:// or https://');
   return {
     id: String(tile.id || `k-${Date.now().toString(36)}-${idx}`),
     label: String(tile.label || 'Key').slice(0, 24),
@@ -90,7 +92,7 @@ export class MacroRunner {
   _load() {
     if (!this.file) return;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const parsed = readJsonSafe(this.file, undefined);
       if (Array.isArray(parsed) && parsed.length) this.pages = parsed;
     } catch {
       // Defaults
@@ -100,8 +102,7 @@ export class MacroRunner {
   _save() {
     if (!this.file) return;
     try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file, JSON.stringify(this.pages, null, 2));
+      writeJsonAtomic(this.file, this.pages);
     } catch {
       // Non-fatal
     }
@@ -112,7 +113,7 @@ export class MacroRunner {
   }
 
   savePages(pages) {
-    if (!Array.isArray(pages) || !pages.length) throw new Error('Macro pages must be a non-empty array');
+    if (!Array.isArray(pages) || !pages.length) throw new InputError('Macro pages must be a non-empty array');
     this.pages = pages.slice(0, 8).map((p, i) => ({
       id: String(p.id || `page-${i}`),
       name: String(p.name || `Page ${i + 1}`).slice(0, 30),

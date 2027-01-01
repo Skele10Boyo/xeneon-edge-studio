@@ -4,8 +4,39 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { VirtualXeneonDevice } from './virtual-xeneon-device.mjs';
 import { nativeScriptPath } from './app-paths.mjs';
+import { validateVcpWrite } from './frame-gate.mjs';
 
 const WIN_DAEMON_PATH = nativeScriptPath('win-xeneon-daemon.ps1');
+
+// Daemon supervision tuning
+const STDERR_RING_CHARS = 4000;
+const RESTART_MAX_ATTEMPTS = 6;
+const RESTART_BASE_DELAY_MS = 1000;
+const RESTART_MAX_DELAY_MS = 30000;
+const REPROBE_INTERVAL_MS = 10000;
+
+/**
+ * Resolve Windows PowerShell 5.1 by absolute path so a hijacked PATH / CWD
+ * cannot substitute another powershell.exe. Falls back to PATH lookup.
+ */
+export function resolvePowerShellPath(env = process.env, exists = fs.existsSync) {
+  const root = env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows';
+  const full = path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    if (exists(full)) return full;
+  } catch {
+    // fall through
+  }
+  return 'powershell.exe';
+}
+
+/** Parse one nvidia-smi CSV field: "[N/A]", "N/A", "" -> null; otherwise a finite number or null. */
+export function parseSmiNumber(field) {
+  const s = String(field ?? '').trim();
+  if (!s || /n\/a|not supported|unknown|err/i.test(s)) return null;
+  const n = Number.parseFloat(s.replace(/[^0-9.+-]/g, ''));
+  return Number.isFinite(n) ? n : null;
+}
 
 function execCmd(cmd, args, timeout = 2500) {
   return new Promise((resolve) => {
@@ -48,34 +79,77 @@ export class PlatformBridge {
     this._lastNet = null;
     this._lastNetAt = 0;
     this._touchState = { noActivate: true, cursorGuard: true, digimonMapped: true };
+    // Daemon supervision state
+    this._powershellPath = null;
+    this._lastStderr = '';
+    this._lastProbe = null;
+    this._stopping = false;
+    this._daemonWanted = false; // true once the daemon has initialised successfully at least once
+    this._restartAttempts = 0;
+    this._restartTimer = null;
+    this._reprobeTimer = null;
+    this._reprobing = false;
+    this._lastWinRates = { rxKbps: 0, txKbps: 0 };
   }
 
   async init() {
     if (process.platform === 'win32' && !this.forceVirtual && fs.existsSync(WIN_DAEMON_PATH)) {
+      this._stopping = false;
       try {
         await this._startWinDaemon();
         const probe = await this._rpc('hid_probe', {}, 20000);
         this.nativeHost = true;
-        if (probe?.hidConnected || probe?.ddcConnected) {
-          this.mode = 'win32-native';
-        }
+        this._daemonWanted = true;
+        this._restartAttempts = 0;
+        this._applyProbe(probe);
+        this._startReprobe();
       } catch {
+        // Init failed: do not leave a half-initialised PowerShell process running.
         this.mode = 'virtual';
+        this.nativeHost = false;
+        this._daemonWanted = false;
+        this._killDaemon();
       }
     }
     return { mode: this.mode, nativeHost: this.nativeHost, platform: process.platform };
   }
 
+  _appendStderr(text) {
+    if (!text) return;
+    this._lastStderr = (this._lastStderr + text).slice(-STDERR_RING_CHARS);
+  }
+
+  _rejectAllPending(err) {
+    const pending = [...this._pending.values()];
+    this._pending.clear();
+    for (const p of pending) p.reject(err);
+  }
+
   _startWinDaemon() {
     return new Promise((resolve, reject) => {
-      const ps = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', WIN_DAEMON_PATH],
-        { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
-      );
+      let settled = false;
+      const done = (fn, arg) => { if (!settled) { settled = true; fn(arg); } };
+      if (!this._powershellPath) this._powershellPath = resolvePowerShellPath();
+      let ps;
+      try {
+        ps = spawn(
+          this._powershellPath,
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', WIN_DAEMON_PATH],
+          { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+        );
+      } catch (err) {
+        done(reject, err);
+        return;
+      }
       this._psProc = ps;
+      this._stdoutBuf = '';
+      // A dead daemon must never crash Node with EPIPE on write.
+      ps.stdin.on('error', () => {});
+      // StringDecoder-backed decoding keeps multi-byte UTF-8 sequences intact across chunks.
+      ps.stdout.setEncoding('utf8');
       ps.stdout.on('data', (chunk) => {
-        this._stdoutBuf += chunk.toString('utf8');
+        if (this._psProc !== ps) return;
+        this._stdoutBuf += chunk;
         let idx;
         while ((idx = this._stdoutBuf.indexOf('\n')) >= 0) {
           const line = this._stdoutBuf.slice(0, idx).trim();
@@ -93,19 +167,110 @@ export class PlatformBridge {
           }
         }
       });
-      ps.on('error', reject);
-      ps.on('exit', () => {
-        for (const [, p] of this._pending) p.reject(new Error('Win32 daemon exited'));
-        this._pending.clear();
+      // Always drain stderr (a full pipe would block the daemon) and keep the tail for diagnostics.
+      ps.stderr.setEncoding('utf8');
+      ps.stderr.on('data', (chunk) => this._appendStderr(chunk));
+      ps.on('error', (err) => {
+        this._appendStderr(`\n[spawn error] ${err?.message || err}\n`);
+        if (this._psProc === ps) {
+          this._psProc = null;
+          this._rejectAllPending(new Error(`Win32 daemon failed: ${err?.message || err}`));
+          if (settled && !this._stopping && this._daemonWanted) this._scheduleRestart();
+        }
+        done(reject, err);
+      });
+      ps.on('exit', (code, signal) => {
+        if (this._psProc !== ps) return; // stale process (already replaced or shut down)
         this._psProc = null;
+        this._stdoutBuf = '';
+        this._rejectAllPending(new Error(`Win32 daemon exited (${signal || `code ${code}`})`));
+        done(reject, new Error('Win32 daemon exited during startup'));
+        if (!this._stopping && this._daemonWanted) this._scheduleRestart();
       });
       // Give PowerShell a moment to compile embedded C# on first command
-      setTimeout(() => resolve(), 250);
+      setTimeout(() => done(resolve), 250);
     });
   }
 
+  _killDaemon() {
+    const ps = this._psProc;
+    this._psProc = null;
+    this._stdoutBuf = '';
+    if (ps) {
+      try { ps.stdin.end(); } catch {}
+      try { ps.kill(); } catch {}
+    }
+    this._rejectAllPending(new Error('Win32 daemon stopped'));
+  }
+
+  _scheduleRestart() {
+    if (this._restartTimer || this._stopping || !this._daemonWanted) return;
+    if (this._restartAttempts >= RESTART_MAX_ATTEMPTS) {
+      // Give up: keep the app usable on the emulator instead of hammering PowerShell.
+      this._appendStderr(`\n[supervisor] daemon restart abandoned after ${this._restartAttempts} attempts\n`);
+      this._daemonWanted = false;
+      this.nativeHost = false;
+      this.mode = 'virtual';
+      this._stopReprobe();
+      return;
+    }
+    const delay = Math.min(RESTART_MAX_DELAY_MS, RESTART_BASE_DELAY_MS * 2 ** this._restartAttempts);
+    this._restartAttempts += 1;
+    this._restartTimer = setTimeout(async () => {
+      this._restartTimer = null;
+      if (this._stopping || !this._daemonWanted) return;
+      try {
+        await this._startWinDaemon();
+        const probe = await this._rpc('hid_probe', {}, 20000);
+        this._restartAttempts = 0;
+        this._applyProbe(probe);
+      } catch {
+        // Kill a live-but-broken daemon; its exit handler reschedules. Otherwise reschedule directly.
+        if (this._psProc) this._psProc.kill();
+        else this._scheduleRestart();
+      }
+    }, delay);
+    this._restartTimer.unref?.();
+  }
+
+  _applyProbe(probe) {
+    this._lastProbe = probe || null;
+    this.mode = probe?.hidConnected || probe?.ddcConnected ? 'win32-native' : 'virtual';
+  }
+
+  _startReprobe() {
+    if (this._reprobeTimer) return;
+    this._reprobeTimer = setInterval(() => { this._reprobe().catch(() => {}); }, REPROBE_INTERVAL_MS);
+    this._reprobeTimer.unref?.();
+  }
+
+  _stopReprobe() {
+    if (this._reprobeTimer) clearInterval(this._reprobeTimer);
+    this._reprobeTimer = null;
+  }
+
+  /** Re-run hid_probe so an Edge plugged in late (or unplugged) flips mode between win32-native and virtual. */
+  async _reprobe() {
+    if (this._reprobing || this._stopping || !this._psProc) return;
+    this._reprobing = true;
+    try {
+      const probe = await this._rpc('hid_probe', {}, 15000);
+      this._restartAttempts = 0;
+      this._applyProbe(probe);
+    } finally {
+      this._reprobing = false;
+    }
+  }
+
   _rpc(method, params = {}, timeoutMs = 8000) {
-    if (!this._psProc) return Promise.reject(new Error('Win32 daemon not running'));
+    const proc = this._psProc;
+    if (!proc) {
+      const why = this._restartTimer ? ' (restarting)' : '';
+      return Promise.reject(new Error(`Win32 daemon not running${why}`));
+    }
+    if (!proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) {
+      return Promise.reject(new Error('Win32 daemon stdin is closed'));
+    }
     const id = ++this._rpcSeq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -116,23 +281,60 @@ export class PlatformBridge {
         resolve: (val) => { clearTimeout(timer); resolve(val); },
         reject: (err) => { clearTimeout(timer); reject(err); },
       });
-      this._psProc.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      try {
+        proc.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      } catch (err) {
+        const p = this._pending.get(id);
+        this._pending.delete(id);
+        if (p) p.reject(err);
+      }
     });
   }
 
   async shutdown() {
-    if (this._psProc) {
-      try { this._psProc.stdin.end(); } catch {}
-      try { this._psProc.kill(); } catch {}
-      this._psProc = null;
-    }
+    this._stopping = true;
+    this._daemonWanted = false;
+    if (this._restartTimer) clearTimeout(this._restartTimer);
+    this._restartTimer = null;
+    this._stopReprobe();
+    this._killDaemon();
+  }
+
+  /** Supervisor state for diagnostics screens / bug reports. */
+  diagnostics() {
+    return {
+      mode: this.mode,
+      nativeHost: this.nativeHost,
+      daemonRunning: Boolean(this._psProc),
+      powershellPath: this._powershellPath,
+      restartAttempts: this._restartAttempts,
+      restarting: Boolean(this._restartTimer),
+      lastProbe: this._lastProbe,
+      lastStderr: this._lastStderr,
+    };
   }
 
   async probe() {
     if (this.mode === 'win32-native') {
-      return this._rpc('hid_probe');
+      try {
+        const probe = await this._rpc('hid_probe');
+        this._applyProbe(probe);
+        return { ...probe, lastStderr: this._lastStderr };
+      } catch (err) {
+        return {
+          hidConnected: false,
+          ddcConnected: false,
+          touchConnected: false,
+          icueRunning: false,
+          mode: 'win32-native',
+          daemonRunning: Boolean(this._psProc),
+          error: err?.message || String(err),
+          note: 'Windows helper daemon is unavailable; hardware calls will fail until it restarts.',
+          lastStderr: this._lastStderr,
+        };
+      }
     }
-    return {
+    const virtualProbe = {
       hidConnected: true,
       ddcConnected: true,
       touchConnected: true,
@@ -144,6 +346,8 @@ export class PlatformBridge {
         ? 'No physical Xeneon Edge detected; using firmware 20250714V1 emulator.'
         : 'Running on Linux/POSIX host with live OS telemetry + firmware 20250714V1 emulator.',
     };
+    if (this.nativeHost || this._lastStderr) virtualProbe.lastStderr = this._lastStderr;
+    return virtualProbe;
   }
 
   async transactHid(frame) {
@@ -166,6 +370,8 @@ export class PlatformBridge {
 
   async writeVcp(code, value, opts = {}) {
     if (this.mode === 'win32-native') {
+      // Same safety gate as the emulator: refuse factory reset, input switching, out-of-range values.
+      validateVcpWrite(code, value, opts);
       return this._rpc('ddc_write', { code, value });
     }
     return this.virtualDevice.writeVcp(code, value, opts);
@@ -296,7 +502,15 @@ export class PlatformBridge {
 
   async terminateProcess(pid) {
     const num = Number(pid);
-    if (!Number.isInteger(num) || num <= 4) throw new Error(`Refusing invalid or protected PID ${pid}`);
+    if (
+      !Number.isInteger(num) ||
+      num <= 4 ||
+      num === process.pid ||
+      num === process.ppid ||
+      (this._psProc && num === this._psProc.pid)
+    ) {
+      throw new Error(`Refusing invalid or protected PID ${pid}`);
+    }
     if (this.nativeHost) {
       return this._rpc('process_terminate', { pid: num });
     }
@@ -319,8 +533,14 @@ export class PlatformBridge {
 
   async collectTelemetry() {
     if (this.nativeHost) {
-      const raw = await this._rpc('telemetry_snapshot', {}, 10000);
-      return this._normalizeWinTelemetry(raw);
+      let raw = {};
+      try {
+        raw = await this._rpc('telemetry_snapshot', {}, 10000);
+      } catch {
+        // Daemon down/restarting: still return Node-side CPU/uptime instead of failing the poll.
+        raw = {};
+      }
+      return this._normalizeWinTelemetry(raw || {});
     }
     return this._collectPosixTelemetry();
   }
@@ -356,10 +576,10 @@ export class PlatformBridge {
     const avg = perCore.length ? perCore.reduce((a, b) => a + b, 0) / perCore.length : 0;
     const cores = curCpu.length || 1;
 
-    let rxKbps = 0;
-    let txKbps = 0;
-    const rx = Number(raw.net?.rxBytes);
-    const tx = Number(raw.net?.txBytes);
+    // The daemon only samples adapter counters on "heavy" ticks; between them keep the last computed rate.
+    let { rxKbps, txKbps } = this._lastWinRates;
+    const rx = raw.net ? Number(raw.net.rxBytes) : Number.NaN;
+    const tx = raw.net ? Number(raw.net.txBytes) : Number.NaN;
     if (Number.isFinite(rx) && Number.isFinite(tx)) {
       if (this._prevWinNet) {
         const dt = Math.max(0.2, (now - this._prevWinNet.at) / 1000);
@@ -367,6 +587,7 @@ export class PlatformBridge {
         txKbps = Math.max(0, Math.round(((tx - this._prevWinNet.tx) * 8) / 1000 / dt));
       }
       this._prevWinNet = { rx, tx, at: now };
+      this._lastWinRates = { rxKbps, txKbps };
     }
 
     const nextProc = new Map();
@@ -394,7 +615,8 @@ export class PlatformBridge {
       cpu: {
         model: os.cpus()[0]?.model?.trim() || 'CPU',
         cores,
-        loadPct: Number(Number(raw.cpu?.loadPct ?? avg).toFixed(1)),
+        // Prefer Node's per-core average (cheap, same tick); daemon value only as a fallback.
+        loadPct: Number(Number(perCore.length ? avg : (raw.cpu?.loadPct ?? 0)).toFixed(1)),
         perCore,
         freqGhz: Number(((os.cpus()[0]?.speed || 0) / 1000).toFixed(2)),
         tempC: raw.sensors?.cpuTempC ?? null,
@@ -491,7 +713,10 @@ export class PlatformBridge {
     // Processes
     const processes = [];
     try {
-      const res = await execCmd('ps', ['-eo', 'pid,pcpu,pmem,comm', '--sort=-pcpu'], 1000);
+      // `--sort` is GNU procps only; macOS/BSD ps rejects it, so only run it on Linux.
+      const res = process.platform === 'linux'
+        ? await execCmd('ps', ['-eo', 'pid,pcpu,pmem,comm', '--sort=-pcpu'], 1000)
+        : { ok: false, stdout: '' };
       if (res.ok) {
         for (const line of res.stdout.trim().split('\n').slice(1, 9)) {
           const m = line.trim().match(/^(\d+)\s+([\d.]+)\s+([\d.]+)\s+(.+)$/);
@@ -516,7 +741,7 @@ export class PlatformBridge {
       if (smi.ok) {
         for (const line of smi.stdout.trim().split('\n')) {
           const c = line.split(',').map((x) => x.trim());
-          if (c.length >= 7) gpus.push({ name: c[0], loadPct: Number(c[1]), vramUsedMb: Number(c[2]), vramTotalMb: Number(c[3]), tempC: Number(c[4]), powerW: Number(c[5]) || null, fanPct: Number(c[6]) || null });
+          if (c.length >= 7) gpus.push({ name: c[0], loadPct: parseSmiNumber(c[1]), vramUsedMb: parseSmiNumber(c[2]), vramTotalMb: parseSmiNumber(c[3]), tempC: parseSmiNumber(c[4]), powerW: parseSmiNumber(c[5]), fanPct: parseSmiNumber(c[6]) });
         }
       }
     } catch {

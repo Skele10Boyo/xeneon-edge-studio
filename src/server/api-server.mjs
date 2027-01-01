@@ -1,5 +1,6 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import { pipeline } from 'node:stream';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,6 +19,8 @@ import { DeskAppsManager } from '../core/desk-apps.mjs';
 import { InputError } from '../core/errors.mjs';
 import { PhotoLibrary, MAX_PHOTO_BYTES } from '../core/photo-library.mjs';
 import { nativeScriptPath } from '../core/app-paths.mjs';
+import { saveJson, readJsonSafe } from '../core/json-store.mjs';
+import { normalizeTile } from '../core/macro-runner.mjs';
 import {
   fetchOpenMeteoWeather,
   geocodeCity,
@@ -26,7 +29,7 @@ import {
   fetchHomeAssistantStates,
   toggleHomeAssistantEntity,
 } from '../core/integrations.mjs';
-import { MENU_ONLY_SETTINGS, READABLE_SETTINGS } from '../core/protocol-spec.mjs';
+import { MENU_ONLY_SETTINGS, MENU_ONLY_MAP, READABLE_SETTINGS } from '../core/protocol-spec.mjs';
 import { attachWsServer } from './ws-lite.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -43,12 +46,31 @@ const MIME = {
   '.png': 'image/png',
 };
 
+const SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'no-referrer',
+});
+
 function sendJson(res, status, payload) {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
   });
   res.end(JSON.stringify(payload));
+}
+
+/** Stream a file; a missing/locked file ends the response instead of crashing the process. */
+function sendFile(res, file, headers) {
+  res.writeHead(200, { ...SECURITY_HEADERS, ...headers });
+  pipeline(fs.createReadStream(file), res, (err) => {
+    if (err) res.destroy();
+  });
 }
 
 async function readBody(req, maxBytes = 4 * 1024 * 1024) {
@@ -68,18 +90,8 @@ async function readBody(req, maxBytes = 4 * 1024 * 1024) {
   }
 }
 
-function readJsonFile(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
-}
-
-function writeJsonFile(file, data) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(data, null, 2));
-  } catch {
-    // Non-fatal
-  }
-}
+const readJsonFile = readJsonSafe;
+const writeJsonFile = saveJson;
 
 export const DEFAULT_INTEGRATIONS = Object.freeze({
   weatherLat: 47.6062,
@@ -100,6 +112,8 @@ export const DEFAULT_INTEGRATIONS = Object.freeze({
 });
 
 const SECRET_KEYS = ['homeAssistantToken', 'obsPassword'];
+// URLs that work as passwords on their own (secret iCal address, Discord/Slack webhook)
+const SECRET_URL_KEYS = ['icsUrl', 'webhookUrl'];
 
 /** Never send stored secrets back to the browser; expose only whether they are set. */
 export function redactIntegrations(integrations) {
@@ -107,6 +121,89 @@ export function redactIntegrations(integrations) {
   for (const k of SECRET_KEYS) {
     out[`${k}Set`] = Boolean(out[k]);
     delete out[k];
+  }
+  for (const k of SECRET_URL_KEYS) {
+    out[`${k}Set`] = Boolean(out[k]);
+    out[k] = maskUrl(out[k]);
+  }
+  return out;
+}
+
+/** Show only scheme + host of a secret URL, e.g. "https://discord.com/…". */
+export function maskUrl(u) {
+  if (!u) return '';
+  try {
+    const url = new URL(String(u));
+    return `${url.protocol}//${url.host}/…`;
+  } catch {
+    return '…';
+  }
+}
+
+/**
+ * Only answer requests addressed to this machine by name. Blocks DNS-rebinding, where a
+ * website points its own hostname at 127.0.0.1 to read the local API.
+ */
+export function isAllowedHost(req, port, bindHost = '127.0.0.1') {
+  const h = String(req.headers.host || '').toLowerCase();
+  return h === `127.0.0.1:${port}` || h === `localhost:${port}` || h === `${String(bindHost).toLowerCase()}:${port}`;
+}
+
+const PING_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$|^\[?[0-9a-f:.]+\]?$/i;
+
+/** Clean ping targets before they are stored: valid host, port 1-65535, at most 4. */
+export function sanitizePingTargets(list) {
+  if (!Array.isArray(list)) throw new InputError('pingTargets must be a list');
+  const out = [];
+  for (const [i, t] of list.entries()) {
+    const host = String(t?.host || '').trim();
+    const port = Number(t?.port);
+    if (!host || host.length > 253 || !PING_HOST_RE.test(host)) throw new InputError(`Invalid ping host: ${host || '(empty)'}`);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new InputError(`Invalid port for ${host}: use 1-65535`);
+    out.push({ id: String(t.id || `t${i}`).slice(0, 24), label: String(t.label || host).slice(0, 40), host, port });
+    if (out.length === 4) break;
+  }
+  return out;
+}
+
+const MAX_NOTES_CHARS = 20000;
+
+/** Shape checks for POST /api/ui-state so a bad client can't store junk that breaks the dashboard. */
+export function sanitizeUiStatePatch(body) {
+  const out = {};
+  const str = (v, max) => typeof v === 'string' && v.length <= max;
+  if ('theme' in body) {
+    if (!str(body.theme, 40) || !/^[a-z0-9-]+$/i.test(body.theme)) throw new InputError('Invalid theme');
+    out.theme = body.theme;
+  }
+  if ('customTheme' in body) {
+    const ct = body.customTheme;
+    if (!ct || typeof ct !== 'object') throw new InputError('customTheme must be an object');
+    const clean = {};
+    for (const k of ['bg', 'card', 'accent', 'text']) {
+      if (!/^#[0-9a-f]{6}$/i.test(String(ct[k] || ''))) throw new InputError(`customTheme.${k} must be a #rrggbb colour`);
+      clean[k] = ct[k];
+    }
+    out.customTheme = clean;
+  }
+  if ('activePage' in body) {
+    if (!str(body.activePage, 40)) throw new InputError('Invalid activePage');
+    out.activePage = body.activePage;
+  }
+  if ('layoutMode' in body) {
+    if (!str(body.layoutMode, 20)) throw new InputError('Invalid layoutMode');
+    out.layoutMode = body.layoutMode;
+  }
+  if ('notes' in body) {
+    if (typeof body.notes !== 'string') throw new InputError('notes must be text');
+    out.notes = body.notes.slice(0, MAX_NOTES_CHARS);
+  }
+  if ('gridPages' in body) {
+    const gp = body.gridPages;
+    const ok = Array.isArray(gp) && gp.length <= 20 && gp.every((p) => p && typeof p === 'object' && str(p.id, 40) && (p.tiles === undefined || (Array.isArray(p.tiles) && p.tiles.length <= 40)));
+    if (!ok) throw new InputError('Invalid page layout');
+    if (JSON.stringify(gp).length > 200000) throw new InputError('Page layout too large');
+    out.gridPages = gp;
   }
   return out;
 }
@@ -140,6 +237,37 @@ export function sanitizeAutoCycle(raw) {
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n) || n <= 0) return 0;
   return Math.max(10, Math.min(3600, n));
+}
+
+async function readResponseTextLimited(res, maxBytes = 2 * 1024 * 1024) {
+  if (!res.body?.getReader) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('Response too large');
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error('Response too large');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function urlOrigin(u) {
+  try {
+    const x = new URL(String(u));
+    return `${x.protocol}//${x.host}`.toLowerCase();
+  } catch {
+    return '';
+  }
 }
 
 export async function createXeneonServer(opts = {}) {
@@ -188,6 +316,11 @@ export async function createXeneonServer(opts = {}) {
   uiState.layoutMode ??= 'full';
   uiState.notes ??= '';
   uiState.integrations = { ...DEFAULT_INTEGRATIONS, ...(uiState.integrations || {}) };
+  try {
+    uiState.integrations.pingTargets = sanitizePingTargets(uiState.integrations.pingTargets);
+  } catch {
+    uiState.integrations.pingTargets = DEFAULT_PROBE_TARGETS.map((t) => ({ ...t }));
+  }
   uiState.idlePolicy ??= { enabled: false, dimAfterSec: 300, dimBacklight: 15, blankAfterSec: 0 };
   uiState.alertRules ??= [];
   uiState.weatherCache ??= null;
@@ -195,6 +328,7 @@ export async function createXeneonServer(opts = {}) {
   uiState.calendarError ??= null;
   uiState.screensaver = sanitizeScreensaver(uiState.screensaver);
   uiState.autoCycleSec = sanitizeAutoCycle(uiState.autoCycleSec);
+  if (typeof uiState.autoSwitchEnabled === 'boolean') presets.autoSwitchEnabled = uiState.autoSwitchEnabled;
   // Remove placeholder data written by pre-1.1 builds
   delete uiState.smartHomeEntities;
   if (Array.isArray(uiState.calendarCache) && uiState.calendarCache.some((e) => e.summary === 'Studio Session — Acoustic Check')) uiState.calendarCache = [];
@@ -244,7 +378,7 @@ export async function createXeneonServer(opts = {}) {
       const url = String(integ().icsUrl).replace(/^webcal:\/\//i, 'https://');
       const r = await fetch(url, { signal: AbortSignal.timeout(6000) });
       if (!r.ok) throw new Error(`Calendar HTTP ${r.status}`);
-      uiState.calendarCache = parseIcsCalendar(await r.text());
+      uiState.calendarCache = parseIcsCalendar(await readResponseTextLimited(r, 2 * 1024 * 1024));
       uiState.calendarError = null;
       persist();
     } catch (e) {
@@ -279,6 +413,12 @@ export async function createXeneonServer(opts = {}) {
     return res;
   }
 
+  presets.onAutoApply = async (name, source) => {
+    const out = await applyPresetAndSync(name, source);
+    broadcast({ type: 'hardware', data: await hw.getStatus() });
+    return out;
+  };
+
   const macros = new MacroRunner({
     dataDir,
     platform: opts.platform,
@@ -311,8 +451,12 @@ export async function createXeneonServer(opts = {}) {
         return bridge.setMasterVolume(Math.max(0, Math.min(100, cur + delta)));
       },
       haToggle: async (entity) => {
-        if (!haConfigured()) throw new Error('Home Assistant is not set up (Settings → Home Assistant)');
-        await toggleHomeAssistantEntity(haCfg(), entity);
+        if (!haConfigured()) throw new InputError('Home Assistant is not set up (Settings → Home Assistant)');
+        const entityId = String(entity || '').trim();
+        if (!integ().homeAssistantEntities.includes(entityId)) {
+          throw new InputError(`Entity '${entityId}' is not in your configured Home Assistant entities`);
+        }
+        await toggleHomeAssistantEntity(haCfg(), entityId);
         return refreshHomeAssistant();
       },
     },
@@ -327,7 +471,18 @@ export async function createXeneonServer(opts = {}) {
     },
   });
 
-  let latestTelemetry = await bridge.collectTelemetry();
+  let latestTelemetry;
+  try {
+    latestTelemetry = await bridge.collectTelemetry();
+  } catch {
+    latestTelemetry = {
+      cpu: { loadPct: 0, cores: 1, perCore: [] },
+      memory: { usedPct: 0, totalGb: 0, usedGb: 0 },
+      gpus: [],
+      disks: [],
+      processes: [],
+    };
+  }
   const mergeNetwork = (t) => {
     const n = netProbe.getSummary();
     t.network = { ...(t.network || {}), pingMs: n.primaryMs, jitterMs: n.jitterMs, lossPct: n.lossPct, pingTargets: n.targets };
@@ -353,8 +508,8 @@ export async function createXeneonServer(opts = {}) {
 
   async function buildSnapshot() {
     const hardware = await hw.getStatus();
-    const audio = await bridge.getAudioState();
-    const touch = await bridge.getTouchDiagnostics();
+    const audio = await bridge.getAudioState().catch((e) => ({ error: e.message }));
+    const touch = await bridge.getTouchDiagnostics().catch((e) => ({ error: e.message }));
     return {
       app: {
         name: 'Edge Studio',
@@ -398,14 +553,28 @@ export async function createXeneonServer(opts = {}) {
 
   async function applySettings(body = {}) {
     if (body.integrations && typeof body.integrations === 'object') {
+      const prev = { ...uiState.integrations };
       const incoming = { ...body.integrations };
       for (const k of SECRET_KEYS) {
         // Blank secret field = keep existing; explicit null = clear
         if (incoming[k] === '' || incoming[k] === undefined) delete incoming[k];
         else if (incoming[k] === null) incoming[k] = '';
       }
+      for (const k of SECRET_URL_KEYS) {
+        if (incoming[k] === undefined) continue;
+        if (incoming[k] === null || incoming[k] === '') incoming[k] = '';
+        else if (incoming[k] === maskUrl(prev[k]) || String(incoming[k]).endsWith('/…') || incoming[k] === '…') {
+          delete incoming[k];
+        }
+      }
       for (const k of Object.keys(incoming)) {
         if (!(k in DEFAULT_INTEGRATIONS)) delete incoming[k];
+      }
+      if (incoming.icsUrl && !/^(https?|webcal):\/\//i.test(String(incoming.icsUrl))) {
+        throw new InputError('Calendar URL must start with https://, http://, or webcal://');
+      }
+      if (incoming.webhookUrl && !/^https?:\/\//i.test(String(incoming.webhookUrl))) {
+        throw new InputError('Webhook URL must start with https:// or http://');
       }
       if (incoming.homeAssistantEntities !== undefined) {
         const list = Array.isArray(incoming.homeAssistantEntities)
@@ -420,8 +589,21 @@ export async function createXeneonServer(opts = {}) {
         }).slice(0, 6);
       }
       if (incoming.weatherUnits !== undefined) incoming.weatherUnits = incoming.weatherUnits === 'metric' ? 'metric' : 'imperial';
-      if (incoming.obsPort !== undefined) incoming.obsPort = Number(incoming.obsPort) || 4455;
-      const prev = { ...uiState.integrations };
+      if (incoming.obsPort !== undefined) {
+        const p = Number(incoming.obsPort);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) throw new InputError('OBS port must be 1-65535');
+        incoming.obsPort = p;
+      }
+      if (incoming.pingTargets !== undefined) {
+        incoming.pingTargets = sanitizePingTargets(incoming.pingTargets);
+      }
+      // Prevent leaking saved credentials to a newly entered server.
+      if ('homeAssistantUrl' in incoming && urlOrigin(incoming.homeAssistantUrl) !== urlOrigin(prev.homeAssistantUrl) && !('homeAssistantToken' in incoming)) {
+        incoming.homeAssistantToken = '';
+      }
+      if ('obsHost' in incoming && String(incoming.obsHost).trim() !== String(prev.obsHost).trim() && !('obsPassword' in incoming)) {
+        incoming.obsPassword = '';
+      }
       Object.assign(uiState.integrations, incoming);
 
       if (incoming.pingTargets) netProbe.setTargets(uiState.integrations.pingTargets);
@@ -444,23 +626,39 @@ export async function createXeneonServer(opts = {}) {
     return getSettings();
   }
 
-  const httpServer = http.createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://${host}`);
-    const pathname = url.pathname;
+  async function handleRequest(req, res) {
+    if (!isAllowedHost(req, httpServer.address()?.port, host)) {
+      res.writeHead(421, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'Invalid Host header' }));
+      return;
+    }
 
     if (req.method === 'OPTIONS') {
-      res.writeHead(204);
+      res.writeHead(204, SECURITY_HEADERS);
       res.end();
       return;
     }
 
     try {
+      let url;
+      try {
+        url = new URL(req.url || '/', `http://${host}`);
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'Malformed request URL' });
+      }
+      const pathname = url.pathname;
+
       if (pathname.startsWith('/widgets/custom/')) {
         const parts = pathname.split('/').filter(Boolean);
         const widgetId = decodeURIComponent(parts[2] || '');
         const html = customWidgets.getRenderedHtml(widgetId);
         if (!html) return sendJson(res, 404, { ok: false, error: 'Widget not found' });
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': 'sandbox allow-scripts',
+        });
         res.end(html);
         return;
       }
@@ -468,8 +666,7 @@ export async function createXeneonServer(opts = {}) {
       if (req.method === 'GET' && pathname.startsWith('/photos/')) {
         const hit = photos.resolve(decodeURIComponent(pathname.slice('/photos/'.length)));
         if (!hit) return sendJson(res, 404, { ok: false, error: 'Photo not found' });
-        res.writeHead(200, { 'Content-Type': hit.mime, 'Cache-Control': 'max-age=300', 'X-Content-Type-Options': 'nosniff' });
-        fs.createReadStream(hit.file).pipe(res);
+        sendFile(res, hit.file, { 'Content-Type': hit.mime, 'Cache-Control': 'max-age=300' });
         return;
       }
 
@@ -574,6 +771,8 @@ export async function createXeneonServer(opts = {}) {
           case 'POST /api/presets/autoswitch': {
             const body = await readBody(req);
             presets.autoSwitchEnabled = Boolean(body.enabled);
+            uiState.autoSwitchEnabled = presets.autoSwitchEnabled;
+            persist();
             return sendJson(res, 200, { ok: true, data: { autoSwitchEnabled: presets.autoSwitchEnabled } });
           }
 
@@ -617,9 +816,12 @@ export async function createXeneonServer(opts = {}) {
           case 'POST /api/health/report': {
             const body = await readBody(req);
             const format = body.format || 'html';
+            if (!['html', 'markdown', 'json'].includes(format)) {
+              throw new InputError('Report format must be html, markdown, or json');
+            }
             const content = health.generateHealthReport({ format });
             const type = format === 'html' ? 'text/html' : format === 'markdown' ? 'text/markdown' : 'application/json';
-            res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8` });
+            res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': `${type}; charset=utf-8` });
             res.end(content);
             return;
           }
@@ -646,8 +848,8 @@ export async function createXeneonServer(opts = {}) {
 
           case 'GET /api/media/artwork': {
             const art = await bridge.getNowPlayingArtwork();
-            if (!art) { res.writeHead(204); res.end(); return; }
-            res.writeHead(200, { 'Content-Type': art.mime, 'Cache-Control': 'no-store' });
+            if (!art) { res.writeHead(204, SECURITY_HEADERS); res.end(); return; }
+            res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': art.mime, 'Cache-Control': 'no-store' });
             res.end(art.data);
             return;
           }
@@ -671,7 +873,8 @@ export async function createXeneonServer(opts = {}) {
 
           case 'POST /api/macros/execute': {
             const body = await readBody(req);
-            return sendJson(res, 200, { ok: true, data: await macros.executeMacro(body.action || body) });
+            const clean = normalizeTile({ action: body.action || body }).action;
+            return sendJson(res, 200, { ok: true, data: await macros.executeMacro(clean) });
           }
 
           case 'POST /api/macros/pages': {
@@ -710,8 +913,7 @@ export async function createXeneonServer(opts = {}) {
 
           case 'POST /api/ui-state': {
             const body = await readBody(req);
-            const allowed = ['theme', 'customTheme', 'activePage', 'layoutMode', 'notes', 'gridPages'];
-            for (const k of allowed) if (k in body) uiState[k] = body[k];
+            Object.assign(uiState, sanitizeUiStatePatch(body));
             if ('screensaver' in body) uiState.screensaver = sanitizeScreensaver({ ...uiState.screensaver, ...body.screensaver });
             if ('autoCycleSec' in body) uiState.autoCycleSec = sanitizeAutoCycle(body.autoCycleSec);
             persist();
@@ -752,7 +954,11 @@ export async function createXeneonServer(opts = {}) {
           case 'POST /api/integrations/smarthome': {
             const body = await readBody(req);
             if (!haConfigured()) return sendJson(res, 400, { ok: false, error: 'Home Assistant is not set up yet (Control Center → Settings)' });
-            await toggleHomeAssistantEntity(haCfg(), String(body.id || ''));
+            const entityId = String(body.id || '').trim();
+            if (!integ().homeAssistantEntities.includes(entityId)) {
+              throw new InputError(`Entity '${entityId}' is not in your configured Home Assistant entities`);
+            }
+            await toggleHomeAssistantEntity(haCfg(), entityId);
             return sendJson(res, 200, { ok: true, data: await refreshHomeAssistant() });
           }
 
@@ -888,8 +1094,9 @@ export async function createXeneonServer(opts = {}) {
         }
         if (req.method === 'GET' && pathname.startsWith('/api/presets/') && pathname.endsWith('/export')) {
           const name = decodeURIComponent(pathname.slice('/api/presets/'.length, -'/export'.length));
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(presets.exportPreset(name));
+          const exported = presets.exportPreset(name);
+          res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(exported);
           return;
         }
         if (req.method === 'DELETE' && pathname.startsWith('/api/photos/')) {
@@ -915,8 +1122,14 @@ export async function createXeneonServer(opts = {}) {
       if (!full.startsWith(RENDERER_DIR + path.sep)) return sendJson(res, 403, { ok: false, error: 'Forbidden' });
       if (!fs.existsSync(full) || fs.statSync(full).isDirectory()) return sendJson(res, 404, { ok: false, error: 'Not found' });
       const ext = path.extname(full).toLowerCase();
-      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
-      fs.createReadStream(full).pipe(res);
+      const headers = {
+        'Content-Type': MIME[ext] || 'application/octet-stream',
+        'Cache-Control': 'no-store',
+        ...(ext === '.html' ? {
+          'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-src 'self'; object-src 'none'; base-uri 'none'",
+        } : {}),
+      };
+      sendFile(res, full, headers);
     } catch (err) {
       const status = err.code === 'SAFETY_REFUSED' || String(err.name) === 'SafetyRefusedError' ? 400
         : Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode
@@ -927,11 +1140,15 @@ export async function createXeneonServer(opts = {}) {
         code: err.code || 'SERVER_ERROR',
       });
     }
+  }
+
+  const httpServer = http.createServer((req, res) => {
+    handleRequest(req, res).catch(() => { try { res.destroy(); } catch {} });
   });
 
   ws = attachWsServer(httpServer, {
     path: '/ws',
-    verify: (req) => isTrustedRequest(req, httpServer.address()?.port),
+    verify: (req) => isAllowedHost(req, httpServer.address()?.port, host) && isTrustedRequest(req, httpServer.address()?.port),
     async onConnection(client) {
       try {
         client.sendJson({ type: 'snapshot', data: await buildSnapshot() });
@@ -950,7 +1167,15 @@ export async function createXeneonServer(opts = {}) {
 
   obs.on('state', (s) => broadcast({ type: 'obs', data: s }));
 
-  const pollTimer = setInterval(async () => {
+  let pollStopped = false;
+  let pollTimer = null;
+  const schedulePoll = () => {
+    if (pollStopped) return;
+    pollTimer = setTimeout(runPoll, pollIntervalMs);
+    pollTimer.unref?.();
+  };
+  async function runPoll() {
+    if (pollStopped) return;
     try {
       latestTelemetry = mergeNetwork(await bridge.collectTelemetry());
       const scored = health.ingest(latestTelemetry);
@@ -969,8 +1194,11 @@ export async function createXeneonServer(opts = {}) {
       });
     } catch {
       // Keep polling alive
+    } finally {
+      schedulePoll();
     }
-  }, pollIntervalMs);
+  }
+  schedulePoll();
 
   // Background refreshers (network latency, weather, calendar, Home Assistant, schedule)
   const timers = [];
@@ -1000,7 +1228,8 @@ export async function createXeneonServer(opts = {}) {
   }
 
   const stopAll = async () => {
-    clearInterval(pollTimer);
+    pollStopped = true;
+    clearTimeout(pollTimer);
     for (const t of timers) clearInterval(t);
     scheduler.stop();
     obs.disconnect();

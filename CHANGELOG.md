@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.3.2
+
+Thorough review pass across server security, Windows native hardware/touch handling, Electron packaging, dashboard UI/accessibility, CLI, and docs.
+
+**Security & data safety**
+- Crash-safe atomic JSON saves (temp file + fsync + rename with `.bak` fallback and `.corrupt` preservation) for presets, deck pages, schedules, desk apps, and remembered monitor settings.
+- DNS-rebinding protection via `Host` header checks on both HTTP and WebSocket connections (returns `421` for unexpected hosts).
+- Strict Content-Security-Policy on `/cockpit` and `/control` pages, `sandbox allow-scripts` CSP header on `/widgets/custom/*`, and standard security headers (`nosniff`, `X-Frame-Options`, `Referrer-Policy`).
+- Private calendar and webhook URLs are now masked in API responses (keeping the saved value if you save settings unchanged); changing the Home Assistant URL origin or OBS host clears saved credentials unless a new one is entered.
+- Home Assistant toggles only accept entities you configured; ping targets, OBS port, dashboard UI state, report format, deck/schedule actions, and hardware settings are validated cleanly with `400` errors.
+- Custom widget delete prevents path traversal; calendar and RSS feed reads are capped at 2 MB; WebSocket client frames require masking and are capped at 1 MB; health history rotates at 5 MB and flushes every 10 samples instead of every sample after filling memory.
+- Fixed a crash when exporting a missing preset (now returns `404`), fixed overlapping telemetry polls, prevented stale OBS WebSocket reconnect races, and persisted foreground auto-switch across restarts with a busy guard.
+
+**Windows hardware & touch**
+- Enabled per-monitor DPI awareness (v2) in the native daemon and converted touch-guard bounds from DIP to physical screen pixels (with one retry if startup is slow).
+- Pinned HID overlapped I/O buffers and waited on cancelled I/O before freeing; synchronized cursor-guard start/stop threads.
+- Fixed Core Audio `PROPVARIANT` size (24 bytes) + `PropVariantClear`, explicit COM `Bool` marshaling, invariant-culture JSON formatting, and safe `ConvertFrom-Json` / `nvidia-smi` parsing.
+- Improved daemon supervision with full `powershell.exe` path resolution, `stdin` error handling, UTF-8 decoding, `stderr` ring buffer, exponential-backoff restarts, 10 s hotplug re-probing, and shutdown cleanup if init fails.
+- Cut per-tick WMI/process query overhead, refused terminating the app's own/parent/helper PIDs, checked `validateVcpWrite` on native DDC writes, removed the 2560×720 size fallback for DDC monitor matching, and passed `CDS_UPDATEREGISTRY` on rotation.
+- Touch-mapping repair script verifies its registry backup (saved under `%APPDATA%\Edge Studio\backups`) before editing and creates a proper HID device interface entry name.
+- Manual screen off is no longer undone by the idle policy; Kelvin rejects non-finite input and returns the clamped value.
+
+**Desktop app & packaging**
+- Intercepted `/control` and `/cockpit` links so the frameless Edge window opens Control Center instead of getting stuck navigating away.
+- Added debounced display hotplug/metrics relayout so the dashboard follows the Edge when it connects late or wakes from power-off.
+- Added temporary keyboard focus mode when tapping text fields on the Edge (`window.xeneonShell.setKeyboardMode`).
+- Moved default global hotkeys to `Ctrl+Alt+Shift+X/P/B/L` to avoid colliding with European `AltGr` characters.
+- Switched packaged Windows "Start with Windows" to `app.setLoginItemSettings` with `--hidden` (Unicode-safe, starts quietly in the tray) and added `build/installer.nsh` to clean up startup entries on uninstall.
+- Locked dashboard zoom to 100% (independent of Control Center), hid the default menu in packaged builds, enabled explicit Electron sandbox + permission allowlist + security fuses, clamped `portrait` layout to the Edge bounds, and dropped unused `docs/` and `bin/` from `app.asar`.
+- Updated `Build-Windows-Portable.bat` and `Launch-Edge-Studio.bat` to warn if run from inside a ZIP, check for Node.js 22.12+, use `npm ci` (with `npm install` fallback), honour `XENEON_PORT`, and prefer the built `dist\win-unpacked` app when present.
+- Guarded `server.mjs` shutdown against repeated signals with a 3 s timeout and `SIGHUP` handling.
+
+**Dashboard & accessibility**
+- Paused background tile redraws briefly while touching tiles so taps and two-tap confirms (`Sure?`) aren't wiped mid-press; added two-tap confirmation to tile, custom-widget, and photo deletion.
+- Fixed the cleaning-mode hold-to-exit interval leak, stale album-art blob URL races, and `animLoop` frame order/visibility/screensaver pausing with cached theme colors.
+- Added WebSocket offline indicator with exponential backoff, immediate initial clock render, Control Center preview mode (`/cockpit?preview=1`), focus-visible outlines, screen-reader-only day checkboxes, toast ARIA live regions, `aria-current`, better light-theme contrast, and larger touch/edit targets.
+- Renamed jargon preset labels to **Everyday**, **Night**, and **PC Health Check** (ids unchanged) and renamed the RSS hint to **Live Feeds**.
+
+**CLI & docs**
+- Fixed `xeneon-ctl health report --format json` failing on JSON without an `ok` field, added friendly ECONNREFUSED guidance, and validated `kelvin`, `get`, `set`, `preset apply`, `osd key`, and report formats.
+- Rewrote `README.md` with accurate build-from-source instructions, screenshots, `System` as default page, hotkey/CLI/Sonora docs, MIT `LICENSE`, bug report template, and CI workflow.
+
 ## 1.3.1
 
 **Windows build fix**
@@ -24,7 +66,7 @@
 ## 1.3.0
 
 **New**
-- **Glance page** (new default page, added once to existing layouts): Photo Frame, Break Buddy, big clock, Countdowns, Crypto Ticker and world weather.
+- **Glance page** (added once to existing layouts): Photo Frame, Break Buddy, big clock, Countdowns, Crypto Ticker and world weather.
 - **Photo Frame**: slideshow of your own pictures with fade, shuffle, pause and 10 s – 5 min intervals. Upload/delete photos in Control Center → Widgets, or drop files into `.xeneon-data/photos/`.
 - **Countdowns**: days-until tiles for trips, launches and birthdays (add/delete on the strip).
 - **Break Buddy**: 20-20-20 eye breaks, stretch and water reminders with snooze; finishing one logs the matching daily habit. Includes a guided breathing exercise (box, calm 4-7-8, easy).

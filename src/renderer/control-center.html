@@ -35,14 +35,14 @@
           <span class="badge-chip" id="ccModeBadge">Connecting…</span>
         </div>
         <div class="cc-frame-wrap" id="previewWrap">
-          <iframe id="cockpitPreview" src="/cockpit" title="Xeneon Edge dashboard preview"></iframe>
+          <iframe id="cockpitPreview" src="/cockpit?preview=1" title="Xeneon Edge dashboard preview"></iframe>
         </div>
       </section>
 
       <section id="tabHost"></section>
     </main>
   </div>
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script type="module" src="./control-center.mjs"></script>
 </body>
 </html>

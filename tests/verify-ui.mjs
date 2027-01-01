@@ -119,7 +119,21 @@ srv.services.deskApps.markets = {
   fetchedAt: new Date().toISOString(),
 };
 const setUi = (body) => fetch(`${srv.url}/api/ui-state`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-const chrome = spawn('/usr/bin/google-chrome', [
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ].filter(Boolean);
+  for (const c of candidates) if (fs.existsSync(c)) return c;
+  throw new Error('Could not find Chrome or Edge. Set CHROME_PATH to its executable.');
+}
+const chrome = spawn(findChrome(), [
   '--headless=new',
   '--no-sandbox',
   '--disable-gpu',

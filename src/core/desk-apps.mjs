@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { InputError } from './errors.mjs';
+import { writeJsonAtomic, readJsonSafe } from './json-store.mjs';
 
 export function todayKey(now = new Date()) {
   const y = now.getFullYear();
@@ -163,12 +164,34 @@ export function parseRssOrAtom(xmlText, maxItems = 12) {
   return out;
 }
 
+async function readTextLimited(res, maxBytes = 2 * 1024 * 1024) {
+  if (!res.body?.getReader) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('Feed response too large');
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error('Feed response too large');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 export async function fetchCustomRss(url, fetchImpl = fetch) {
   const target = String(url || '').trim();
   if (!/^https?:\/\//i.test(target)) throw new InputError('RSS feed URL must start with http:// or https://');
   const res = await fetchImpl(target, { signal: AbortSignal.timeout(5000) });
   if (!res.ok) throw new Error(`RSS HTTP ${res.status}`);
-  return parseRssOrAtom(await res.text());
+  return parseRssOrAtom(await readTextLimited(res, 2 * 1024 * 1024));
 }
 
 export const DEFAULT_MARKET_COINS = Object.freeze(['bitcoin', 'ethereum', 'solana', 'dogecoin']);
@@ -286,9 +309,9 @@ export class DeskAppsManager {
   }
 
   _load() {
-    if (!this.file || !fs.existsSync(this.file)) return;
+    if (!this.file) return;
     try {
-      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const saved = readJsonSafe(this.file, undefined);
       const def = defaultState(this.nowFn());
       if (saved && typeof saved === 'object') {
         this.state = {
@@ -313,8 +336,7 @@ export class DeskAppsManager {
   _save() {
     if (!this.file) return;
     try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file, JSON.stringify(this.state, null, 2));
+      writeJsonAtomic(this.file, this.state);
     } catch {
       // Non-fatal
     }

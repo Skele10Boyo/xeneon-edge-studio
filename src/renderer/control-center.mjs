@@ -1,5 +1,5 @@
 import { WIDGET_CATALOG, WIDGET_CATEGORIES, DEFAULT_GRID_PAGES, DECK_TEMPLATES } from './widgets.mjs';
-import { esc, toast, api, run } from './ui-common.mjs';
+import { esc, toast, api, run, downloadBlob, confirmTap } from './ui-common.mjs';
 
 const state = {
   tab: 'display',
@@ -25,10 +25,7 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const SS_SCENES = [['photos', 'My photos'], ['starfield', 'Starfield'], ['orbs', 'Glow orbs'], ['rain', 'Rain'], ['synthgrid', 'Synth grid'], ['ripples', 'Ripples']];
 
 function download(name, text, type) {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([text], { type }));
-  a.download = name;
-  a.click();
+  downloadBlob(new Blob([text], { type }), name);
 }
 
 function scalePreview() {
@@ -118,7 +115,7 @@ function tabDisplay(host) {
   const s = state.snapshot;
   const hw = s.hardware.readable || {};
   const mo = s.hardware.menuOnly || {};
-  const slider = (label, key, min, max, val, extra = '') => `<div class="slider-row"><span>${label}</span><input type="range" min="${min}" max="${max}" value="${val ?? min}" data-hw="${key}" ${extra}><span class="val">${val ?? '—'}</span></div>`;
+  const slider = (label, key, min, max, val, extra = '') => `<div class="slider-row"><span>${label}</span><input type="range" min="${min}" max="${max}" value="${val ?? min}" data-hw="${key}" aria-label="${esc(label)}" ${extra}><span class="val">${val ?? '—'}</span></div>`;
   const sel = (label, key, opts, cur) => `<div class="kv-row"><span>${label}</span><select class="select-sm" data-hw-sel="${key}">${opts.map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`;
   host.innerHTML = `<div class="cc-grid">
     <div class="cc-card">
@@ -127,7 +124,7 @@ function tabDisplay(host) {
       ${slider('Brightness', 'brightness', 0, 100, hw.brightness)}
       ${slider('Contrast', 'contrast', 0, 100, hw.contrast)}
       ${slider('Sharpness', 'sharpness', 0, 4, hw.sharpness)}
-      <div class="slider-row"><span>White balance</span><input type="range" min="2500" max="9500" step="100" value="${hw.estimatedKelvin ?? 6500}" data-kelvin="1"><span class="val">${hw.estimatedKelvin ?? 6500}K</span></div>
+      <div class="slider-row"><span>White balance</span><input type="range" min="2500" max="9500" step="100" value="${hw.estimatedKelvin ?? 6500}" data-kelvin="1" aria-label="White balance"><span class="val">${hw.estimatedKelvin ?? 6500}K</span></div>
       <details><summary class="sub-num">Fine-tune red / green / blue</summary>
         ${slider('Red', 'red', 0, 255, hw.red)}
         ${slider('Green', 'green', 0, 255, hw.green)}
@@ -180,7 +177,7 @@ function tabTouch(host) {
       <h3>Sonora</h3>
       <div class="kv-row"><span>Sonora</span><span class="badge-chip ${son.sonoraRunning ? '' : 'warn'}">${son.sonoraRunning ? 'Running' : 'Not running'}</span></div>
       <div class="kv-row"><span>Output device</span><strong>${esc(son.defaultOutput || '—')}</strong></div>
-      <div class="sub-num">Edge Studio never changes your audio routing, uses its own port (47890) and hotkeys (Ctrl+Alt+…), so it runs fine alongside Sonora.</div>
+      <div class="sub-num">Edge Studio never changes your audio routing, uses its own port (47890) and hotkeys (Ctrl+Alt+Shift+X/P/B/L), so it runs fine alongside Sonora.</div>
       <div class="ctrl-grid">
         <button class="btn primary" id="ccDockLeft">Dashboard left, Sonora right</button>
         <button class="btn" id="ccDockFull">Dashboard full width</button>
@@ -410,7 +407,7 @@ function tabSchedule(host) {
           <input type="checkbox" data-r="enabled" ${r.enabled ? 'checked' : ''} title="Enabled">
           <input data-r="label" value="${esc(r.label)}" placeholder="Name" style="max-width:160px;">
           <input type="time" data-r="time" value="${esc(r.time)}">
-          <div class="days">${DAY_NAMES.map((d, di) => `<label class="day ${r.days.includes(di) ? 'on' : ''}"><input type="checkbox" data-day="${di}" ${r.days.includes(di) ? 'checked' : ''} hidden>${d[0]}</label>`).join('')}</div>
+          <div class="days">${DAY_NAMES.map((d, di) => `<label class="day ${r.days.includes(di) ? 'on' : ''}"><input class="sr-only" type="checkbox" data-day="${di}" aria-label="${d}" ${r.days.includes(di) ? 'checked' : ''}>${d[0]}</label>`).join('')}</div>
           ${actionEditor(r.action)}
           <div class="key-btns"><button class="btn btn-xs danger" data-rule-del="${i}">✕</button></div>
         </div>`).join('') || '<div class="sub-num">No scheduled actions.</div>'}
@@ -432,7 +429,7 @@ function tabSchedule(host) {
       r.action = readAction(row);
     });
   };
-  $$('.day', host).forEach((lbl) => { lbl.onclick = (e) => { e.preventDefault(); const c = $('input', lbl); c.checked = !c.checked; lbl.classList.toggle('on', c.checked); }; });
+  $$('.day input', host).forEach((c) => { c.onchange = () => c.closest('.day')?.classList.toggle('on', c.checked); });
   bindActionTypeChange(host, (row, type) => { syncFromDom(); rules[Number(row.dataset.row)].action = { type }; tabSchedule(host); });
   $$('[data-rule-del]', host).forEach((b) => { b.onclick = () => { syncFromDom(); rules.splice(Number(b.dataset.ruleDel), 1); tabSchedule(host); }; });
   $('#schedAdd').onclick = () => { syncFromDom(); rules.push({ label: 'New', time: '21:00', days: [], enabled: true, action: { type: 'kelvin', kelvin: 4500 } }); tabSchedule(host); };
@@ -543,7 +540,7 @@ function tabWidgets(host) {
     toast('Widget saved');
     await loadSnapshot();
   });
-  $$('[data-del-w]', host).forEach((b) => { b.onclick = run(async () => { await api('DELETE', `/api/widgets/custom/${encodeURIComponent(b.dataset.delW)}`); await loadSnapshot(); }); });
+  $$('[data-del-w]', host).forEach((b) => { b.onclick = run(async () => { if (!confirmTap(b)) return; await api('DELETE', `/api/widgets/custom/${encodeURIComponent(b.dataset.delW)}`); await loadSnapshot(); }); });
 
   api('GET', '/api/photos').then((d) => { const el = $('#photoFolder'); if (el && d?.folder) el.textContent = d.folder; }).catch(() => {});
   const readAsDataUrl = (file) => new Promise((resolve, reject) => {
@@ -568,6 +565,7 @@ function tabWidgets(host) {
   });
   $$('[data-del-photo]', host).forEach((b) => {
     b.onclick = run(async () => {
+      if (!confirmTap(b)) return;
       await api('DELETE', `/api/photos/${encodeURIComponent(b.dataset.delPhoto)}`);
       toast('Photo removed');
       await loadSnapshot();
@@ -627,7 +625,7 @@ function tabSettings(host) {
       <div class="sub-num">Google: Settings → your calendar → "Secret address in iCal format". Outlook: Settings → Shared calendars → Publish → ICS.</div>
       <button class="btn" id="calRefresh">Refresh calendar</button>
       <h4>Custom RSS / Atom feed</h4>
-      <label class="af"><span>Feed URL (used by Steam Deals &amp; Tech News widget)</span><input id="rssFeedUrl" value="${esc(state.snapshot.desk?.feedConfig?.customRssUrl || '')}" placeholder="https://example.com/feed.xml"></label>
+      <label class="af"><span>Feed URL (used by the Live Feeds widget)</span><input id="rssFeedUrl" value="${esc(state.snapshot.desk?.feedConfig?.customRssUrl || '')}" placeholder="https://example.com/feed.xml"></label>
       <div class="sub-num">Steam Deals and Hacker News work automatically without any URL.</div>
     </div>
 
@@ -674,10 +672,28 @@ xeneon-ctl health report --format html</pre>
   <div class="save-bar"><span class="sub-num">Secrets are stored only on this PC and never shown again.</span><button class="btn primary" id="saveSettings">Save settings</button></div>`;
 
   const collect = () => {
-    const targets = $('#pingTargets').value.split(',').map((x) => x.trim()).filter(Boolean).map((x, idx) => {
+    const rawTargets = $('#pingTargets').value.split(',').map((x) => x.trim()).filter(Boolean);
+    const targets = rawTargets.map((x, idx) => {
       const m = x.match(/^\[?([^\]]+?)\]?:(\d+)$/);
-      return m ? { id: `t${idx}`, label: m[1], host: m[1], port: Number(m[2]) } : null;
-    }).filter(Boolean);
+      const port = m ? Number(m[2]) : NaN;
+      if (!m || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error(`Invalid ping target "${x}" — use host:port (e.g. 1.1.1.1:443)`);
+      }
+      return { id: `t${idx}`, label: m[1], host: m[1], port };
+    });
+    const obsPort = Number($('#obsPort').value);
+    if (!Number.isInteger(obsPort) || obsPort < 1 || obsPort > 65535) {
+      throw new Error('OBS port must be a whole number between 1 and 65535');
+    }
+    const idleDim = Number($('#idleDim').value);
+    const idleBlank = Number($('#idleBlank').value);
+    const idleLevel = Number($('#idleLevel').value);
+    if (!Number.isFinite(idleDim) || idleDim < 0 || !Number.isFinite(idleBlank) || idleBlank < 0) {
+      throw new Error('Idle minutes must be 0 or higher');
+    }
+    if (!Number.isFinite(idleLevel) || idleLevel < 0 || idleLevel > 100) {
+      throw new Error('Dim backlight must be between 0 and 100');
+    }
     return {
       integrations: {
         weatherUnits: $('#wUnits').value,
@@ -688,16 +704,16 @@ xeneon-ctl health report --format html</pre>
         homeAssistantEntities: $('#haEntities').value,
         obsEnabled: $('#obsOn').checked,
         obsHost: $('#obsHost').value.trim() || '127.0.0.1',
-        obsPort: Number($('#obsPort').value) || 4455,
+        obsPort,
         obsPassword: $('#obsPass').value,
         webhookUrl: $('#hookUrl').value.trim(),
-        ...(targets.length ? { pingTargets: targets } : {}),
+        pingTargets: targets,
       },
       idlePolicy: {
         enabled: $('#idleOn').checked,
-        dimAfterSec: Number($('#idleDim').value) * 60,
-        dimBacklight: Number($('#idleLevel').value),
-        blankAfterSec: Number($('#idleBlank').value) * 60,
+        dimAfterSec: Math.round(idleDim * 60),
+        dimBacklight: Math.round(idleLevel),
+        blankAfterSec: Math.round(idleBlank * 60),
       },
       ...(auto.supported ? { autostart: $('#setAutostart').checked } : {}),
     };
@@ -779,12 +795,26 @@ function bindCommon(host) {
 
 function selectTab(tab) {
   state.tab = tab;
-  $$('.cc-nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $$('.cc-nav-btn').forEach((b) => {
+    const active = b.dataset.tab === tab;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-current', active ? 'page' : 'false');
+  });
   if (tab === 'deck') state.deckDraft = null;
   if (tab === 'schedule') state.scheduleDraft = null;
   renderTab();
 }
 
 $$('.cc-nav-btn').forEach((btn) => { btn.onclick = () => selectTab(btn.dataset.tab); });
+const dashLink = document.querySelector('a[href="/cockpit"]');
+if (dashLink) {
+  dashLink.addEventListener('click', (e) => {
+    if (window.xeneonShell?.showCockpit) {
+      e.preventDefault();
+      window.xeneonShell.showCockpit();
+      toast('Dashboard shown');
+    }
+  });
+}
 
 loadSnapshot().catch((e) => toast(e.message));

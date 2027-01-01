@@ -2,8 +2,12 @@ import { drawSparkline, drawRadialGauge, drawPassiveAudioViz } from './charts.mj
 import { DEFAULT_GRID_PAGES, WIDGET_CATALOG, WIDGET_CATEGORIES, THEMES } from './widgets.mjs';
 import { renderDeskWidget, bindDeskHandlers, tickDeskWidgets, drawDeskCanvases, DESK_SYNC_WIDGETS } from './desk-widgets.mjs';
 import { AMBIENT_SCENES, ambientArt } from './ambient-art.mjs';
-import { esc, num, fmtTime, tileHdr, emptyState, toast, api, run } from './ui-common.mjs';
+import { esc, num, fmtTime, tileHdr, emptyState, toast, api, run, safeHex, refreshThemeColors, themeColors, downloadBlob, confirmTap } from './ui-common.mjs';
 import { renderExtraWidget, bindExtraHandlers, tickExtraWidgets, drawExtraCanvases, drawExtraStatic, EXTRA_SYNC_WIDGETS } from './extra-widgets.mjs';
+
+/** Control Center embeds the dashboard as a live preview (`/cockpit?preview=1`): no screensaver, no reminders, slow animation. */
+const PREVIEW = new URLSearchParams(location.search).has('preview');
+if (PREVIEW) document.documentElement.classList.add('preview');
 
 const TELEMETRY_WIDGETS = new Set([
   'cpu-matrix', 'gpu-radar', 'health-score', 'smart-storage',
@@ -52,6 +56,7 @@ function applyTheme(themeId, customTheme) {
   const t = THEMES.find((x) => x.id === themeId) || THEMES[0];
   const btn = document.getElementById('btnThemeCycle');
   if (btn) btn.textContent = t.label;
+  refreshThemeColors();
 }
 
 function applyLayoutClass(mode) {
@@ -73,7 +78,7 @@ function currentPage() {
 function renderRail() {
   const host = document.getElementById('railPages');
   host.innerHTML = state.pages.map((p) => `
-    <button class="rail-btn ${p.id === state.activePage ? 'active' : ''}" data-page="${esc(p.id)}">
+    <button class="rail-btn ${p.id === state.activePage ? 'active' : ''}" data-page="${esc(p.id)}" aria-current="${p.id === state.activePage ? 'page' : 'false'}">
       <span class="ico">${esc(p.icon || '◈')}</span><span>${esc(p.label)}</span>
     </button>
   `).join('');
@@ -106,8 +111,13 @@ function renderHeaderMeta() {
 
   const h = s.health || { score: 100, grade: 'Good' };
   const pill = document.getElementById('healthPill');
-  pill.className = `pill ${h.score >= 80 ? 'ok' : h.score >= 55 ? 'warn' : 'crit'}`;
-  document.getElementById('healthPillText').textContent = `Health ${h.score} · ${h.grade}`;
+  if (document.body.classList.contains('offline')) {
+    pill.className = 'pill warn reconnecting';
+    document.getElementById('healthPillText').textContent = 'Reconnecting…';
+  } else {
+    pill.className = `pill ${h.score >= 80 ? 'ok' : h.score >= 55 ? 'warn' : 'crit'}`;
+    document.getElementById('healthPillText').textContent = `Health ${num(h.score)} · ${h.grade}`;
+  }
 
   const sp = document.getElementById('sonoraPill');
   const running = s.sonora?.sonoraRunning;
@@ -130,7 +140,7 @@ function displayControls(s, compact) {
   const hw = s.hardware?.readable || {};
   const mo = s.hardware?.menuOnly || {};
   const slider = (label, key, min, max, val, step = 1, attr = 'data-hw') =>
-    `<div class="slider-row"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${val}" ${attr}="${key}"><span class="val">${val}</span></div>`;
+    `<div class="slider-row"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${esc(val)}" ${attr}="${key}" aria-label="${esc(label)}"><span class="val">${esc(val)}</span></div>`;
   const sliders = [
     slider('Backlight', 'backlight', 0, 100, hw.backlight ?? 80),
     slider('Brightness', 'brightness', 0, 100, hw.brightness ?? 50),
@@ -183,7 +193,7 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
       return `
         ${tileHdr('CPU & Memory', `${num(t.cpu?.freqGhz, 1)} GHz · ${t.cpu?.tempC == null ? 'temp —' : `${Math.round(t.cpu.tempC)}°C`}`)}
         <div class="tile-body">
-          <div class="kv-row"><span class="big-num">${Math.round(t.cpu?.loadPct ?? 0)}%</span><span class="sub-num">${t.cpu?.cores ?? 0} threads · RAM ${Math.round(t.memory?.usedPct ?? 0)}%</span></div>
+          <div class="kv-row"><span class="big-num">${Math.round(t.cpu?.loadPct ?? 0)}%</span><span class="sub-num">${num(t.cpu?.cores ?? 0)} threads · RAM ${Math.round(t.memory?.usedPct ?? 0)}%</span></div>
           <canvas class="spark-canvas" data-spark="cpu"></canvas>
           ${cores.length ? `<div class="core-bars">${cores.map((c) => `<div class="core-bar" title="${Math.round(c)}%"><i style="height:${Math.min(100, Math.max(0, c))}%"></i></div>`).join('')}</div>` : ''}
         </div>`;
@@ -198,7 +208,7 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
         <div class="tile-body">
           <div class="kv-row"><span class="big-num">${Math.round(gpu.loadPct ?? 0)}%</span><span class="sub-num">${gpu.vramTotalMb ? `VRAM ${(gpu.vramUsedMb / 1024).toFixed(1)}/${(gpu.vramTotalMb / 1024).toFixed(0)} GB` : ''}</span></div>
           <canvas class="spark-canvas" data-spark="gpu"></canvas>
-          <div class="kv-row"><span class="sub-num">${esc(gpu.name)}</span><span class="tile-meta">${gpu.fanPct == null ? '' : `Fan ${gpu.fanPct}%`}</span></div>
+          <div class="kv-row"><span class="sub-num">${esc(gpu.name)}</span><span class="tile-meta">${gpu.fanPct == null ? '' : `Fan ${num(gpu.fanPct)}%`}</span></div>
         </div>`;
 
     case 'health-score':
@@ -206,12 +216,12 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
         ${tileHdr('PC Health', `${h.alerts?.length || 0} alert${h.alerts?.length === 1 ? '' : 's'}`)}
         <div class="tile-body">
           <div style="display:flex;align-items:center;gap:14px;">
-            <canvas id="healthGauge" width="96" height="96" style="width:96px;height:96px;flex-shrink:0;"></canvas>
+            <canvas data-health-gauge width="96" height="96" style="width:96px;height:96px;flex-shrink:0;"></canvas>
             <div style="flex:1;display:grid;gap:5px;font-size:12px;">
-              <div class="kv-row"><span>Temperatures</span><strong style="color:var(--accent)">${h.subScores?.thermal ?? 100}</strong></div>
-              <div class="kv-row"><span>Storage</span><strong>${h.subScores?.storage ?? 100}</strong></div>
-              <div class="kv-row"><span>Memory</span><strong>${h.subScores?.memory ?? 100}</strong></div>
-              <div class="kv-row"><span>Network</span><strong>${h.subScores?.network ?? 100}</strong></div>
+              <div class="kv-row"><span>Temperatures</span><strong style="color:var(--accent)">${num(h.subScores?.thermal ?? 100)}</strong></div>
+              <div class="kv-row"><span>Storage</span><strong>${num(h.subScores?.storage ?? 100)}</strong></div>
+              <div class="kv-row"><span>Memory</span><strong>${num(h.subScores?.memory ?? 100)}</strong></div>
+              <div class="kv-row"><span>Network</span><strong>${num(h.subScores?.network ?? 100)}</strong></div>
             </div>
           </div>
           <div class="sub-num" style="margin-top:auto;">${h.alerts?.[0] ? `⚠ ${esc(h.alerts[0].label)}: ${esc(h.alerts[0].value)}` : '✓ Everything looks good'}</div>
@@ -223,8 +233,8 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
       return `
         ${tileHdr('Storage', esc(disk.healthStatus || ''))}
         <div class="tile-body">
-          <div class="kv-row"><strong style="font-size:13px;">${esc(disk.model || disk.name || 'Drive')}</strong><span class="tile-meta">${disk.tempC == null ? '' : `${disk.tempC}°C`}</span></div>
-          <div class="kv-row"><span class="sub-num">${num(disk.freePct)}% free${disk.sizeGb ? ` of ${Math.round(disk.sizeGb)} GB` : ''}${disk.wearPct == null ? '' : ` · wear ${disk.wearPct}%`}</span><span class="sub-num">${disk.readMBps == null ? '' : `R ${disk.readMBps} / W ${disk.writeMBps} MB/s`}</span></div>
+          <div class="kv-row"><strong style="font-size:13px;">${esc(disk.model || disk.name || 'Drive')}</strong><span class="tile-meta">${disk.tempC == null ? '' : `${num(disk.tempC)}°C`}</span></div>
+          <div class="kv-row"><span class="sub-num">${num(disk.freePct)}% free${disk.sizeGb ? ` of ${Math.round(disk.sizeGb)} GB` : ''}${disk.wearPct == null ? '' : ` · wear ${num(disk.wearPct)}%`}</span><span class="sub-num">${disk.readMBps == null ? '' : `R ${num(disk.readMBps, 1)} / W ${num(disk.writeMBps, 1)} MB/s`}</span></div>
           <div class="bar"><i style="width:${100 - (Number(disk.freePct) || 0)}%"></i></div>
           ${(t.disks || []).slice(1, rowSpan > 1 ? 4 : 1).map((d) => `<div class="kv-row"><span class="sub-num">${esc(d.model || d.name)}</span><span class="sub-num">${num(d.freePct)}% free</span></div>`).join('')}
         </div>`;
@@ -259,8 +269,8 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
             <button class="btn ${aud.default?.muted ? 'danger' : ''}" data-audio-mute="1">${aud.default?.muted ? 'Unmute' : 'Mute'}</button>
             <button class="btn ${aud.micMuted ? 'danger' : ''}" data-audio-mic="1">${aud.micMuted ? 'Mic muted' : 'Mute mic'}</button>
           </div>
-          <div class="slider-row"><span>Master</span><input type="range" min="0" max="100" value="${aud.default?.volume ?? 70}" data-audio-master="1"><span class="val">${aud.default?.volume ?? 70}%</span></div>
-          ${(aud.sessions || []).slice(0, rowSpan > 1 ? 4 : 1).map((ses) => `<div class="slider-row"><span title="${esc(ses.name)}">${esc(String(ses.name).slice(0, 12))}</span><input type="range" min="0" max="100" value="${ses.volume}" data-audio-session="${esc(ses.id)}"><span class="val">${ses.volume}%</span></div>`).join('')}
+          <div class="slider-row"><span>Master</span><input type="range" min="0" max="100" value="${num(aud.default?.volume ?? 70)}" data-audio-master="1" aria-label="Master volume"><span class="val">${num(aud.default?.volume ?? 70)}%</span></div>
+          ${(aud.sessions || []).slice(0, rowSpan > 1 ? 4 : 1).map((ses) => `<div class="slider-row"><span title="${esc(ses.name)}">${esc(String(ses.name).slice(0, 12))}</span><input type="range" min="0" max="100" value="${num(ses.volume)}" data-audio-session="${esc(ses.id)}" aria-label="${esc(ses.name)} volume"><span class="val">${num(ses.volume)}%</span></div>`).join('')}
           ${rowSpan > 1 ? '<button class="btn" data-action="dock-sonora">Put Sonora beside the dashboard</button>' : ''}
         </div>`;
     }
@@ -274,7 +284,7 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
         ${tileHdr('Now Playing', esc(app))}
         <div class="tile-body np">
           <div class="np-row">
-            ${m.hasArtwork && state.artUrl ? `<img class="np-art" src="${state.artUrl}" alt="">` : '<div class="np-art np-art-empty">♫</div>'}
+            ${m.hasArtwork && state.artUrl ? `<img class="np-art" src="${esc(state.artUrl)}" alt="">` : '<div class="np-art np-art-empty">♫</div>'}
             <div class="np-text">
               <div class="np-title">${esc(m.title)}</div>
               <div class="sub-num">${esc(m.artist)}${m.album ? ` · ${esc(m.album)}` : ''}</div>
@@ -291,9 +301,9 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
 
     case 'audio-viz':
       return `
-        ${tileHdr('Ambient Visualizer', `<button class="btn btn-xs" data-action="cycle-viz">${state.vizMode}</button>`)}
+        ${tileHdr('Ambient Visualizer', `<button class="btn btn-xs" data-action="cycle-viz">${esc(state.vizMode)}</button>`)}
         <div class="tile-body">
-          <canvas class="viz-canvas" id="passiveVizCanvas"></canvas>
+          <canvas class="viz-canvas" data-passive-viz></canvas>
           <div class="sub-num">Decorative animation. For a real visualizer, dock Sonora beside the dashboard.</div>
         </div>`;
 
@@ -306,7 +316,7 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
       return `
         ${tileHdr('Deck', pages.length > 1 ? pages.map((p, i) => `<button class="btn btn-xs ${i === state.deckPage ? 'active' : ''}" data-deck-page="${i}">${esc(p.name)}</button>`).join(' ') : `${tiles.length} keys`)}
         <div class="tile-body">
-          ${tiles.length ? `<div class="deck-grid" style="grid-template-columns:repeat(${deckCols},minmax(0,1fr));">${tiles.map((k, idx) => `<button class="deck-key" style="border-color:${esc(k.color)}66;box-shadow:inset 0 0 22px ${esc(k.color)}20" data-macro-idx="${idx}" title="${esc(k.label)}"><span class="d-ico">${esc(k.icon)}</span><span>${esc(k.label)}</span></button>`).join('')}</div>`
+          ${tiles.length ? `<div class="deck-grid" style="grid-template-columns:repeat(${deckCols},minmax(0,1fr));">${tiles.map((k, idx) => `<button class="deck-key" style="border-color:${safeHex(k.color, '#64748b')}66;box-shadow:inset 0 0 22px ${safeHex(k.color, '#64748b')}20" data-macro-idx="${idx}" title="${esc(k.label)}"><span class="d-ico">${esc(k.icon)}</span><span>${esc(k.label)}</span></button>`).join('')}</div>`
             : emptyState('No keys yet. Add some in Control Center → Deck.')}
         </div>`;
     }
@@ -353,13 +363,13 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
       const clocks = zones.slice(0, 4).map((z) => {
         let time = '—';
         try { time = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', timeZone: z }).format(new Date()); } catch {}
-        return `<div class="chip"><span>${esc(z.split('/').pop().replaceAll('_', ' '))}</span><strong class="mono">${time}</strong></div>`;
+        return `<div class="chip"><span>${esc(z.split('/').pop().replaceAll('_', ' '))}</span><strong class="mono">${esc(time)}</strong></div>`;
       }).join('');
       return `
         ${tileHdr('Weather', esc(city))}
         <div class="tile-body">
-          ${w ? `<div class="kv-row"><span class="big-num">${w.temp}${esc(w.tempUnit)}</span><span class="sub-num">${esc(w.condition)} · feels ${w.feelsLike}° · ${w.wind} ${esc(w.windUnit)}</span></div>
-            ${rowSpan > 1 && w.daily?.length ? `<div class="ctrl-grid-3">${w.daily.slice(0, 3).map((d) => `<div class="chip col"><span>${new Date(`${d.date}T12:00`).toLocaleDateString([], { weekday: 'short' })}</span><strong>${d.hi}° / ${d.lo}°</strong><span class="sub-num">${esc(d.label)}${d.rainPct != null ? ` · ${d.rainPct}%` : ''}</span></div>`).join('')}</div>` : ''}`
+          ${w ? `<div class="kv-row"><span class="big-num">${num(w.temp)}${esc(w.tempUnit)}</span><span class="sub-num">${esc(w.condition)} · feels ${num(w.feelsLike)}° · ${num(w.wind)} ${esc(w.windUnit)}</span></div>
+            ${rowSpan > 1 && w.daily?.length ? `<div class="ctrl-grid-3">${w.daily.slice(0, 3).map((d) => `<div class="chip col"><span>${new Date(`${d.date}T12:00`).toLocaleDateString([], { weekday: 'short' })}</span><strong>${num(d.hi)}° / ${num(d.lo)}°</strong><span class="sub-num">${esc(d.label)}${d.rainPct != null ? ` · ${num(d.rainPct)}%` : ''}</span></div>`).join('')}</div>` : ''}`
             : emptyState(s.integrationStatus?.weather?.error ? `Weather unavailable: ${esc(s.integrationStatus.weather.error)}` : city ? `Loading weather for ${esc(city)}…` : 'Set your city in Control Center → Settings.')}
           ${rowSpan > 1 && clocks ? `<div class="ctrl-grid">${clocks}</div>` : ''}
         </div>`;
@@ -379,7 +389,7 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
               <button class="btn btn-xs" data-timer="reset">Reset</button>
             </div>
           </div>
-          <textarea class="input-sm" id="scratchpad" placeholder="Scratchpad notes…" style="flex:1;resize:none;">${esc(s.uiState?.notes || '')}</textarea>
+          <textarea class="input-sm" data-scratchpad aria-label="Scratchpad notes" placeholder="Scratchpad notes…" style="flex:1;resize:none;">${esc(s.uiState?.notes || '')}</textarea>
         </div>`;
     }
 
@@ -408,10 +418,10 @@ function editBarHtml(tile, idx, total) {
     <select data-tile-widget="${idx}" title="Swap widget">${opts}</select>
     <button data-resize-w="-1" data-idx="${idx}" title="Narrower">−</button>
     <button data-resize-w="1" data-idx="${idx}" title="Wider">+</button>
-    <button data-resize-h="${idx}" title="Cycle height (1/2/3 rows)">↕${tile.row}</button>
+    <button data-resize-h="${idx}" title="Cycle height (1/2/3 rows)">↕${num(tile.row)}</button>
     <button data-swap="-1" data-idx="${idx}" title="Move left" ${idx === 0 ? 'disabled' : ''}>◀</button>
     <button data-swap="1" data-idx="${idx}" title="Move right" ${idx === total - 1 ? 'disabled' : ''}>▶</button>
-    <button data-tile-del="${idx}" title="Remove tile" style="border-color:var(--crit);color:#fb7185;">✕</button>
+    <button class="edit-del" data-tile-del="${idx}" title="Remove tile (tap twice)">✕</button>
   </div>`;
 }
 
@@ -448,7 +458,13 @@ function renderTile(widgetId) {
 }
 
 function renderTilesInSet(widgetSet) {
-  if (!state.snapshot || state.editMode || interacting) return;
+  if (!state.snapshot || state.editMode) return;
+  if (renderHeld()) {
+    // Someone is touching a tile (or deciding on a "Sure?" button): redraw once they're done.
+    for (const w of widgetSet) deferredWidgets.add(w);
+    scheduleDeferredRender();
+    return;
+  }
   const page = currentPage();
   let changed = false;
   document.querySelectorAll('.tile[data-widget]').forEach((el) => {
@@ -465,9 +481,36 @@ function renderTilesInSet(widgetSet) {
   drawLiveVisuals();
 }
 
-let interacting = false;
-document.addEventListener('pointerdown', (e) => { if (e.target.closest?.('input,select,textarea')) interacting = true; });
-document.addEventListener('pointerup', () => { setTimeout(() => { interacting = false; }, 300); });
+/**
+ * Background telemetry redraws are paused briefly while the user touches a tile, so taps land on the
+ * button they pressed (and a "Sure?" confirm isn't wiped by the next 1.5 s update).
+ */
+let holdRenderUntil = 0;
+let pointerHeld = false;
+const deferredWidgets = new Set();
+let deferredTimer = null;
+const renderHeld = () => pointerHeld || Date.now() < holdRenderUntil;
+function holdRenders(ms) { holdRenderUntil = Math.max(holdRenderUntil, Date.now() + ms); }
+function scheduleDeferredRender() {
+  if (deferredTimer) return;
+  const wait = Math.max(120, holdRenderUntil - Date.now() + 50);
+  deferredTimer = setTimeout(() => {
+    deferredTimer = null;
+    if (renderHeld()) { scheduleDeferredRender(); return; }
+    if (!deferredWidgets.size) return;
+    const set = new Set(deferredWidgets);
+    deferredWidgets.clear();
+    renderTilesInSet(set);
+  }, wait);
+}
+document.addEventListener('pointerdown', (e) => {
+  if (e.target.closest?.('input,select,textarea')) { pointerHeld = true; holdRenders(300); }
+  if (e.target.closest?.('.tile')) holdRenders(700);
+});
+const releasePointer = () => { if (pointerHeld) { pointerHeld = false; holdRenders(300); } };
+document.addEventListener('pointerup', releasePointer);
+document.addEventListener('pointercancel', releasePointer);
+document.addEventListener('confirm-armed', () => holdRenders(3500));
 
 async function refreshArtwork() {
   const m = state.snapshot?.telemetry?.media;
@@ -480,7 +523,11 @@ async function refreshArtwork() {
   try {
     const res = await fetch('/api/media/artwork');
     if (res.status === 200) {
-      state.artUrl = URL.createObjectURL(await res.blob());
+      const url = URL.createObjectURL(await res.blob());
+      // The track may have changed while this image was downloading: drop the stale one.
+      if (state.artKey !== key) { URL.revokeObjectURL(url); return; }
+      if (state.artUrl) URL.revokeObjectURL(state.artUrl);
+      state.artUrl = url;
       renderTile('now-playing');
     }
   } catch {}
@@ -488,12 +535,15 @@ async function refreshArtwork() {
 
 function drawLiveVisuals() {
   const hist = state.history || [];
-  drawSparkline(document.querySelector('[data-spark="cpu"]'), hist.map((h) => h.cpuLoadPct ?? 0), { color: '#38bdf8', max: 100 });
-  drawSparkline(document.querySelector('[data-spark="gpu"]'), hist.map((h) => h.gpuLoadPct ?? 0), { color: '#f59e0b', max: 100 });
+  const cpu = hist.map((h) => h.cpuLoadPct ?? 0);
+  const gpu = hist.map((h) => h.gpuLoadPct ?? 0);
   const pings = hist.map((h) => h.pingMs ?? 0);
-  drawSparkline(document.querySelector('[data-spark="net"]'), pings, { color: '#10b981', max: Math.max(40, ...pings) });
+  const pingMax = Math.max(40, ...pings);
+  document.querySelectorAll('[data-spark="cpu"]').forEach((c) => drawSparkline(c, cpu, { color: '#38bdf8', max: 100 }));
+  document.querySelectorAll('[data-spark="gpu"]').forEach((c) => drawSparkline(c, gpu, { color: '#f59e0b', max: 100 }));
+  document.querySelectorAll('[data-spark="net"]').forEach((c) => drawSparkline(c, pings, { color: '#10b981', max: pingMax }));
   const hScore = state.snapshot?.health?.score ?? 100;
-  drawRadialGauge(document.getElementById('healthGauge'), hScore, hScore >= 80 ? '#10b981' : hScore >= 55 ? '#f59e0b' : '#f43f5e');
+  document.querySelectorAll('[data-health-gauge]').forEach((c) => drawRadialGauge(c, hScore, hScore >= 80 ? '#10b981' : hScore >= 55 ? '#f59e0b' : '#f43f5e'));
 
   drawExtraStatic(() => state.snapshot);
 
@@ -559,13 +609,7 @@ function bindTileHandlers() {
   on('[data-cw-pick]', 'onchange', (sel) => { state.customWidgetIdx = Number(sel.value); renderTile('custom-slot'); });
   on('[data-proc-end]', 'onclick', async (btn) => {
     const name = btn.dataset.procName || 'process';
-    if (btn.dataset.armed !== '1') {
-      btn.dataset.armed = '1';
-      btn.textContent = 'Sure?';
-      interacting = true;
-      setTimeout(() => { interacting = false; if (btn.isConnected) { btn.dataset.armed = '0'; btn.textContent = 'End'; } }, 3500);
-      return;
-    }
+    if (!confirmTap(btn)) return;
     await api('POST', '/api/processes/terminate', { pid: Number(btn.dataset.procEnd) });
     toast(`Ended ${name}`);
   });
@@ -587,8 +631,13 @@ function bindTileHandlers() {
     state.timerRunning = false;
     renderTile('focus-notes');
   });
-  const sp = document.getElementById('scratchpad');
-  if (sp) sp.onchange = run(() => api('POST', '/api/ui-state', { notes: sp.value }));
+  document.querySelectorAll('[data-scratchpad]').forEach((sp) => {
+    sp.onchange = run(async () => {
+      await api('POST', '/api/ui-state', { notes: sp.value });
+      if (state.snapshot?.uiState) state.snapshot.uiState.notes = sp.value;
+      document.querySelectorAll('[data-scratchpad]').forEach((o) => { if (o !== sp) o.value = sp.value; });
+    });
+  });
 
   // Desk widget handlers
   bindDeskHandlers({
@@ -645,6 +694,7 @@ function bindTileHandlers() {
   });
   document.querySelectorAll('[data-tile-del]').forEach((btn) => {
     btn.onclick = () => {
+      if (!confirmTap(btn, '?')) return;
       currentPage().tiles.splice(Number(btn.dataset.tileDel), 1);
       saveLayout();
       renderGrid();
@@ -778,11 +828,7 @@ document.getElementById('btnExitAmbient').onclick = () => ambientOverlay.classLi
 
 async function downloadHealthReport() {
   const html = await api('POST', '/api/health/report', { format: 'html' });
-  const blob = new Blob([html], { type: 'text/html' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `pc-health-report-${new Date().toISOString().slice(0, 10)}.html`;
-  a.click();
+  downloadBlob(new Blob([html], { type: 'text/html' }), `pc-health-report-${new Date().toISOString().slice(0, 10)}.html`);
   toast('Health report saved');
 }
 
@@ -911,27 +957,41 @@ let holdTimer = null;
 let holdStart = 0;
 const HOLD_LABEL = 'Hold to exit';
 const startHold = () => {
+  clearInterval(holdTimer);
   holdStart = Date.now();
   holdTimer = setInterval(() => {
     const pct = Math.min(100, Math.round(((Date.now() - holdStart) / 1800) * 100));
     unlockBtn.textContent = `${HOLD_LABEL} · ${pct}%`;
     if (pct >= 100) {
       clearInterval(holdTimer);
+      holdTimer = null;
       lockOverlay.classList.add('hidden');
       unlockBtn.textContent = HOLD_LABEL;
     }
   }, 50);
 };
-const endHold = () => { clearInterval(holdTimer); unlockBtn.textContent = HOLD_LABEL; };
+const endHold = () => { clearInterval(holdTimer); holdTimer = null; unlockBtn.textContent = HOLD_LABEL; };
 unlockBtn.onpointerdown = startHold;
 unlockBtn.onpointerup = endHold;
 unlockBtn.onpointerleave = endHold;
+unlockBtn.onpointercancel = endHold;
+window.addEventListener('blur', endHold);
 
 /* ---------------- Live WebSocket feed (surgical partial updates) ---------------- */
 
+let wsRetryMs = 1000;
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onopen = () => {
+    wsRetryMs = 1000;
+    const wasOff = document.body.classList.contains('offline');
+    document.body.classList.remove('offline');
+    if (wasOff) {
+      renderHeaderMeta();
+      refreshStatus({ soft: true }).catch(() => {});
+    }
+  };
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
@@ -963,10 +1023,16 @@ function connectWs() {
         if (!state.snapshot) return;
         state.snapshot.obs = msg.data;
         renderTile('obs-controller');
+      } else if (msg.type === 'customWidgets') {
+        if (!state.snapshot) return;
+        state.snapshot.customWidgets = msg.data;
+        renderTile('custom-slot');
       } else if (msg.type === 'uiState') {
         if (!state.snapshot) return;
         const prevPages = JSON.stringify(state.pages);
         state.snapshot.uiState = msg.data;
+        applyTheme(msg.data?.theme, msg.data?.customTheme);
+        applyLayoutClass(msg.data?.layoutMode);
         if (validPages(msg.data?.gridPages) && JSON.stringify(msg.data.gridPages) !== prevPages && !state.editMode) {
           state.pages = normalizePages(msg.data.gridPages);
           renderRail();
@@ -974,31 +1040,44 @@ function connectWs() {
         }
       } else if (msg.type === 'alert') {
         toast(`⚠ ${msg.data?.label || 'Health alert'}${msg.data?.value ? `: ${msg.data.value}` : ''}`);
-      } else if (['preset', 'hardware', 'macros', 'geometry', 'sonora'].includes(msg.type)) {
+      } else if (msg.type === 'preset') {
+        if (msg.data?.defaultPage && state.pages.some((p) => p.id === msg.data.defaultPage)) {
+          state.activePage = msg.data.defaultPage;
+        }
         refreshStatus().catch(() => {});
+      } else if (['hardware', 'macros', 'geometry', 'sonora'].includes(msg.type)) {
+        refreshStatus({ soft: true }).catch(() => {});
       }
     } catch {}
   };
-  ws.onclose = () => setTimeout(connectWs, 2000);
+  ws.onclose = () => {
+    document.body.classList.add('offline');
+    renderHeaderMeta();
+    const wait = wsRetryMs;
+    wsRetryMs = Math.min(15000, Math.round(wsRetryMs * 1.8));
+    setTimeout(connectWs, wait);
+  };
 }
 
 /* ---------------- Clocks, timers & animation loop ---------------- */
 
-setInterval(() => {
+function tickSecond() {
   const now = new Date();
   const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   document.getElementById('clockPill').textContent = timeStr;
   const ambClock = document.getElementById('ambientHudClock');
   if (ambClock) ambClock.textContent = timeStr;
-  tickDeskWidgets({
-    api,
-    setDesk: (snap) => { if (state.snapshot) state.snapshot.desk = snap; },
-    toast,
-    renderTile,
-  });
-  tickExtraWidgets({ getSnapshot: () => state.snapshot, toast, renderTile });
+  if (!PREVIEW) {
+    tickDeskWidgets({
+      api,
+      setDesk: (snap) => { if (state.snapshot) state.snapshot.desk = snap; },
+      toast,
+      renderTile,
+    });
+    tickExtraWidgets({ getSnapshot: () => state.snapshot, toast, renderTile });
+    checkIdleAndRotation();
+  }
   if (state.screensaverOn) updateScreensaverInfo(now);
-  checkIdleAndRotation();
   if (state.timerRunning && state.timerSec > 0) {
     state.timerSec -= 1;
     const d = document.querySelector('[data-timer-display]');
@@ -1009,28 +1088,39 @@ setInterval(() => {
       renderTile('focus-notes');
     }
   }
-}, 1000);
+}
+tickSecond();
+setInterval(tickSecond, 1000);
 
 // Weather / calendar / AQI / feeds refresh in the background on the server
-setInterval(() => { if (!interacting && !state.editMode) refreshStatus({ soft: true }).catch(() => {}); }, 30000);
+setInterval(() => { if (!renderHeld() && !state.editMode && !document.hidden) refreshStatus({ soft: true }).catch(() => {}); }, 30000);
 
+let lastFrameAt = 0;
 function animLoop(now) {
-  const nowSec = now / 1000;
-  const c = document.getElementById('passiveVizCanvas');
-  if (c) {
-    const cs = getComputedStyle(document.body);
-    drawPassiveAudioViz(c, state.vizMode, nowSec, 0.35, cs.getPropertyValue('--accent').trim() || '#f59e0b', cs.getPropertyValue('--accent-2').trim() || '#38bdf8');
-  }
-  drawExtraCanvases(now);
-  if (state.screensaverOn) drawScreensaver(nowSec);
-  drawDeskCanvases(nowSec, {
-    onBreakerEnd: (score) => {
-      api('POST', '/api/desk/scores', { game: 'breaker', score })
-        .then((snap) => { if (state.snapshot) state.snapshot.desk = snap; })
-        .catch(() => {});
-    },
-  });
   requestAnimationFrame(animLoop);
+  if (document.hidden) return;
+  const pwr = state.snapshot?.hardware?.readable?.powerMode;
+  if (pwr && pwr !== 'on') return;
+  if (PREVIEW && now - lastFrameAt < 66) return;
+  lastFrameAt = now;
+  const nowSec = now / 1000;
+  try {
+    if (state.screensaverOn) {
+      drawScreensaver(nowSec);
+      return;
+    }
+    document.querySelectorAll('[data-passive-viz]').forEach((c) => {
+      drawPassiveAudioViz(c, state.vizMode, nowSec, 0.35, themeColors.accent, themeColors.accent2);
+    });
+    drawExtraCanvases(now);
+    drawDeskCanvases(nowSec, {
+      onBreakerEnd: (score) => {
+        api('POST', '/api/desk/scores', { game: 'breaker', score })
+          .then((snap) => { if (state.snapshot) state.snapshot.desk = snap; })
+          .catch(() => {});
+      },
+    });
+  } catch {}
 }
 requestAnimationFrame(animLoop);
 
@@ -1181,6 +1271,42 @@ document.addEventListener('keydown', (e) => {
   else if (k === 's' || k === 'S') startScreensaver();
   else return;
   e.preventDefault();
+});
+
+// In the desktop app, Settings opens Control Center in its own window instead of navigating the Edge.
+const controlLink = document.querySelector('a.rail-btn[href="/control"]');
+if (controlLink) {
+  controlLink.addEventListener('click', (e) => {
+    if (window.xeneonShell?.openControlCenter) {
+      e.preventDefault();
+      window.xeneonShell.openControlCenter();
+    }
+  });
+}
+
+// Temporarily allow keyboard focus on the Edge when tapping a text input.
+const isTextField = (el) => {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = el.tagName;
+  if (tag === 'TEXTAREA') return true;
+  if (el.isContentEditable) return true;
+  if (tag !== 'INPUT') return false;
+  const type = (el.getAttribute('type') || 'text').toLowerCase();
+  return !['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file', 'hidden'].includes(type);
+};
+document.addEventListener('focusin', (e) => {
+  if (isTextField(e.target)) window.xeneonShell?.setKeyboardMode?.(true);
+});
+document.addEventListener('focusout', () => {
+  setTimeout(() => {
+    if (!isTextField(document.activeElement)) window.xeneonShell?.setKeyboardMode?.(false);
+  }, 0);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isTextField(e.target)) {
+    e.target.blur();
+    window.xeneonShell?.setKeyboardMode?.(false);
+  }
 });
 
 loadLayoutLocal();

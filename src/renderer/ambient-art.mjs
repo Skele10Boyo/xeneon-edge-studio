@@ -2,6 +2,7 @@
  * Multi-touch / pointer-reactive Canvas ambient art engine.
  * Supports 5 scenes usable inline inside a dashboard tile or full-screen on the 2560x720 strip.
  */
+import { themeColors, safeHex } from './ui-common.mjs';
 
 export const AMBIENT_SCENES = Object.freeze([
   { id: 'starfield', label: 'Starfield' },
@@ -97,9 +98,8 @@ export class AmbientArtController {
       canvas.height = h;
     }
     const ctx = canvas.getContext('2d');
-    const cs = getComputedStyle(document.body);
-    const ac = cs.getPropertyValue('--accent').trim() || '#f59e0b';
-    const ac2 = cs.getPropertyValue('--accent-2').trim() || '#38bdf8';
+    const ac = safeHex(themeColors.accent, '#f59e0b');
+    const ac2 = safeHex(themeColors.accent2, '#38bdf8');
 
     ctx.fillStyle = '#06090f';
     ctx.fillRect(0, 0, w, h);

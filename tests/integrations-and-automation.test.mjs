@@ -251,7 +251,14 @@ test('API: blocks cross-site requests, redacts secrets, captures presets, saves 
     assert.ok(!JSON.stringify(snap).includes('SECRET'));
     assert.equal(snap.app.name, 'Edge Studio');
     assert.equal(snap.smartHome.configured, true);
-    assert.deepEqual(redactIntegrations({ obsPassword: 'x' }), { homeAssistantTokenSet: false, obsPasswordSet: true });
+    assert.deepEqual(redactIntegrations({ obsPassword: 'x' }), {
+      homeAssistantTokenSet: false,
+      obsPasswordSet: true,
+      icsUrlSet: false,
+      icsUrl: '',
+      webhookUrlSet: false,
+      webhookUrl: '',
+    });
 
     await post('/api/hardware/settings', { backlight: 33 });
     const cap = await (await post('/api/presets/capture', { label: 'Late Night' })).json();
@@ -265,7 +272,7 @@ test('API: blocks cross-site requests, redacts secrets, captures presets, saves 
     const pages = (await (await post('/api/macros/pages', { pages: [{ id: 'p', name: 'Mine', tiles: [{ label: 'Spotify', icon: '♫', color: '#1db954', action: { type: 'url', url: 'spotify:' } }] }] })).json()).data;
     assert.equal(pages[0].tiles[0].label, 'Spotify');
     const badDeck = await post('/api/macros/pages', { pages: [{ tiles: [{ action: { type: 'url', url: 'javascript:alert(1)' } }] }] });
-    assert.equal(badDeck.status, 500);
+    assert.equal(badDeck.status, 400);
 
     const sched = (await (await post('/api/schedule', { rules: [{ id: 'n', label: 'Night', time: '22:00', action: { type: 'preset', preset: 'cinema-stealth' } }] })).json()).data;
     assert.equal(sched.rules[0].time, '22:00');

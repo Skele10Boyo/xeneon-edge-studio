@@ -1,13 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { writeJsonAtomic, readJsonSafe } from './json-store.mjs';
+import { InputError } from './errors.mjs';
 
 export const BUILTIN_PRESETS = Object.freeze([
   {
     name: 'battlestation',
-    label: 'Battlestation Command',
+    label: 'Everyday',
     builtin: true,
-    description: 'Balanced 6500K clarity, full 2560x720 cockpit, telemetry + media + deck.',
+    description: 'Balanced 6500K color, full-width dashboard with system stats, media, and deck.',
     theme: 'obsidian-ember',
     layoutMode: 'full',
     defaultPage: 'system',
@@ -31,7 +33,7 @@ export const BUILTIN_PRESETS = Object.freeze([
     name: 'competitive-gaming',
     label: 'Competitive Gaming',
     builtin: true,
-    description: 'Overdrive ON, crisp sharpness, Game picture effect, high-visibility vitals.',
+    description: 'Overdrive on, crisp sharpness, Game picture mode, and clear performance stats.',
     theme: 'cyber-yellow',
     layoutMode: 'full',
     defaultPage: 'gaming',
@@ -53,9 +55,9 @@ export const BUILTIN_PRESETS = Object.freeze([
   },
   {
     name: 'sonora-companion',
-    label: 'Sonora Split-Dock',
+    label: 'Sonora Split View',
     builtin: true,
-    description: 'Docks cockpit on left 1280x720 so Sonora runs cleanly beside it on the right 1280x720.',
+    description: 'Places the dashboard on the left half (1280x720) so Sonora fits beside it on the right.',
     theme: 'sonora-champagne',
     layoutMode: 'left-dock',
     defaultPage: 'audio',
@@ -77,9 +79,9 @@ export const BUILTIN_PRESETS = Object.freeze([
   },
   {
     name: 'deep-work',
-    label: 'Deep Work Studio',
+    label: 'Deep Work',
     builtin: true,
-    description: 'Warm 5000K low-eye-strain lighting with calendar, clocks, weather, and focus timer.',
+    description: 'Warm 5000K low-glare display with calendar, clocks, weather, and focus timer.',
     theme: 'arctic-daylight',
     layoutMode: 'full',
     defaultPage: 'productivity',
@@ -101,9 +103,9 @@ export const BUILTIN_PRESETS = Object.freeze([
   },
   {
     name: 'cinema-stealth',
-    label: 'Cinema / Night Stealth',
+    label: 'Night',
     builtin: true,
-    description: 'Dim warm 3600K anti-glare backlighting with maximum low-blue-light protection.',
+    description: 'Dim, warm 3600K backlight with strong blue-light filtering for dark rooms.',
     theme: 'catppuccin-mocha',
     layoutMode: 'ribbon',
     defaultPage: 'audio',
@@ -125,9 +127,9 @@ export const BUILTIN_PRESETS = Object.freeze([
   },
   {
     name: 'thermal-triage',
-    label: 'Thermal & Health Triage',
+    label: 'PC Health Check',
     builtin: true,
-    description: 'Maximum legibility cockpit locked to CPU/GPU thermals, SMART health, and watchdog.',
+    description: 'High-contrast view focused on CPU/GPU temperatures, drive health, and top processes.',
     theme: 'phosphor-crt',
     layoutMode: 'full',
     defaultPage: 'system',
@@ -165,13 +167,15 @@ export class PresetEngine extends EventEmitter {
     this.autoSwitchEnabled = true;
     this.manualOverrideExe = null;
     this._lastForegroundExe = null;
+    this._autoApplying = false;
+    this.onAutoApply = opts.onAutoApply || null;
     this.circadianEnabled = false;
   }
 
   _loadCustom() {
     if (!this.presetsFile) return;
     try {
-      const arr = JSON.parse(fs.readFileSync(this.presetsFile, 'utf8'));
+      const arr = readJsonSafe(this.presetsFile, undefined);
       if (Array.isArray(arr)) {
         for (const p of arr) {
           if (p?.name) this.customPresets.set(p.name, { ...p, builtin: false });
@@ -185,8 +189,7 @@ export class PresetEngine extends EventEmitter {
   _saveCustom() {
     if (!this.presetsFile) return;
     try {
-      fs.mkdirSync(path.dirname(this.presetsFile), { recursive: true });
-      fs.writeFileSync(this.presetsFile, JSON.stringify([...this.customPresets.values()], null, 2));
+      writeJsonAtomic(this.presetsFile, [...this.customPresets.values()]);
     } catch {
       // Non-fatal
     }
@@ -196,8 +199,7 @@ export class PresetEngine extends EventEmitter {
     this.lastJournal = journal;
     if (!this.journalFile) return;
     try {
-      fs.mkdirSync(path.dirname(this.journalFile), { recursive: true });
-      fs.writeFileSync(this.journalFile, JSON.stringify(journal, null, 2));
+      writeJsonAtomic(this.journalFile, journal);
     } catch {
       // Non-fatal
     }
@@ -252,7 +254,7 @@ export class PresetEngine extends EventEmitter {
 
   exportPreset(name) {
     const p = this.getPreset(name);
-    if (!p) throw new Error(`Preset '${name}' not found`);
+    if (!p) throw new InputError(`Preset '${name}' not found`, 404);
     return JSON.stringify({ schema: 'edge-studio-preset-v1', exportedAt: new Date().toISOString(), preset: p }, null, 2);
   }
 
@@ -348,8 +350,15 @@ export class PresetEngine extends EventEmitter {
     const match = this.listPresets().find((p) => (p.autoApps || []).some((a) => a.toLowerCase() === norm));
     if (!match) return { switched: false, reason: 'no-rule-match', exe: norm };
     if (match.name === this.activePresetName) return { switched: false, reason: 'already-active', exe: norm };
+    if (this._autoApplying) return { switched: false, reason: 'busy', exe: norm };
 
-    await this.applyPreset(match.name, { source: `auto-app:${norm}` });
+    this._autoApplying = true;
+    try {
+      if (this.onAutoApply) await this.onAutoApply(match.name, `auto-app:${norm}`);
+      else await this.applyPreset(match.name, { source: `auto-app:${norm}` });
+    } finally {
+      this._autoApplying = false;
+    }
     return { switched: true, preset: match.name, exe: norm };
   }
 

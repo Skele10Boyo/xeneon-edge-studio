@@ -1,8 +1,8 @@
 {
   "name": "edge-studio",
   "productName": "Edge Studio",
-  "version": "1.3.1",
-  "description": "Windows 11 control app for the Corsair Xeneon Edge: display settings, touch dashboard, presets, and PC health monitoring — no iCUE required.",
+  "version": "1.3.2",
+  "description": "Windows 11 control app for the Corsair Xeneon Edge: display settings, touch dashboard, presets, and PC health monitoring \u2014 no iCUE required.",
   "type": "module",
   "main": "src/electron/main.cjs",
   "bin": {
@@ -36,9 +36,7 @@
     },
     "files": [
       "server.mjs",
-      "bin/**/*",
       "src/**/*",
-      "docs/**/*",
       "package.json"
     ],
     "asarUnpack": [
@@ -68,10 +66,17 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Edge Studio",
-      "artifactName": "Edge-Studio-Setup-${version}.${ext}"
+      "artifactName": "Edge-Studio-Setup-${version}.${ext}",
+      "include": "build/installer.nsh"
     },
     "portable": {
       "artifactName": "Edge-Studio-Portable-${version}.${ext}"
+    },
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "onlyLoadAppFromAsar": true
     }
   },
   "allowScripts": {

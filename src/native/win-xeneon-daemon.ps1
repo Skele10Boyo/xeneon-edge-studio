@@ -21,6 +21,7 @@ $CSharpBridge = @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -166,8 +167,8 @@ namespace EdgeStudioNative {
     [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadFile(IntPtr h, byte[] buf, uint len, out uint read, ref NativeOverlapped ov);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr h, byte[] buf, uint len, out uint written, ref NativeOverlapped ov);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadFile(IntPtr h, IntPtr buf, uint len, out uint read, ref NativeOverlapped ov);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr h, IntPtr buf, uint len, out uint written, ref NativeOverlapped ov);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetOverlappedResult(IntPtr h, ref NativeOverlapped ov, out uint xfer, bool wait);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool CancelIoEx(IntPtr h, ref NativeOverlapped ov);
 
@@ -239,27 +240,43 @@ namespace EdgeStudioNative {
           IntPtr h = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
           if (h == new IntPtr(-1)) throw new IOException("Cannot open HID control handle (is iCUE holding it?) err=" + Marshal.GetLastWin32Error());
           try {
-            using (var evW = new ManualResetEvent(false)) {
-              var ovW = new NativeOverlapped { EventHandle = evW.SafeWaitHandle.DangerousGetHandle() };
-              uint written = 0;
-              if (!WriteFile(h, txFrame, (uint)txFrame.Length, out written, ref ovW)) {
-                int err = Marshal.GetLastWin32Error();
-                if (err != 997) throw new IOException("HID WriteFile failed err=" + err);
-                if (!evW.WaitOne(1000)) { CancelIoEx(h, ref ovW); throw new TimeoutException("HID write timeout"); }
-                GetOverlappedResult(h, ref ovW, out written, false);
+            GCHandle txPin = GCHandle.Alloc(txFrame, GCHandleType.Pinned);
+            try {
+              using (var evW = new ManualResetEvent(false)) {
+                var ovW = new NativeOverlapped { EventHandle = evW.SafeWaitHandle.DangerousGetHandle() };
+                uint written = 0;
+                if (!WriteFile(h, txPin.AddrOfPinnedObject(), (uint)txFrame.Length, out written, ref ovW)) {
+                  int err = Marshal.GetLastWin32Error();
+                  if (err != 997) throw new IOException("HID WriteFile failed err=" + err);
+                  if (!evW.WaitOne(1000)) {
+                    CancelIoEx(h, ref ovW);
+                    uint cancelled = 0;
+                    GetOverlappedResult(h, ref ovW, out cancelled, true);
+                    throw new TimeoutException("HID write timeout");
+                  }
+                  GetOverlappedResult(h, ref ovW, out written, false);
+                }
               }
-            }
+            } finally { txPin.Free(); }
             byte[] rx = new byte[64];
-            using (var evR = new ManualResetEvent(false)) {
-              var ovR = new NativeOverlapped { EventHandle = evR.SafeWaitHandle.DangerousGetHandle() };
-              uint read = 0;
-              if (!ReadFile(h, rx, 64, out read, ref ovR)) {
-                int err = Marshal.GetLastWin32Error();
-                if (err != 997) throw new IOException("HID ReadFile failed err=" + err);
-                if (!evR.WaitOne(timeoutMs)) { CancelIoEx(h, ref ovR); throw new TimeoutException("HID read timeout after " + timeoutMs + "ms"); }
-                GetOverlappedResult(h, ref ovR, out read, false);
+            GCHandle rxPin = GCHandle.Alloc(rx, GCHandleType.Pinned);
+            try {
+              using (var evR = new ManualResetEvent(false)) {
+                var ovR = new NativeOverlapped { EventHandle = evR.SafeWaitHandle.DangerousGetHandle() };
+                uint read = 0;
+                if (!ReadFile(h, rxPin.AddrOfPinnedObject(), 64, out read, ref ovR)) {
+                  int err = Marshal.GetLastWin32Error();
+                  if (err != 997) throw new IOException("HID ReadFile failed err=" + err);
+                  if (!evR.WaitOne(timeoutMs)) {
+                    CancelIoEx(h, ref ovR);
+                    uint cancelled = 0;
+                    GetOverlappedResult(h, ref ovR, out cancelled, true);
+                    throw new TimeoutException("HID read timeout after " + timeoutMs + "ms");
+                  }
+                  GetOverlappedResult(h, ref ovR, out read, false);
+                }
               }
-            }
+            } finally { rxPin.Free(); }
             return rx;
           } finally { CloseHandle(h); }
         } finally {
@@ -274,19 +291,15 @@ namespace EdgeStudioNative {
         var mi = new MONITORINFOEX();
         mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
         if (!GetMonitorInfo(hMon, ref mi)) return true;
-        var dd = new DISPLAY_DEVICE();
-        dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
-        if (EnumDisplayDevices(mi.szDevice, 0, ref dd, 0)) {
+        for (uint devIdx = 0; ; devIdx++) {
+          var dd = new DISPLAY_DEVICE();
+          dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+          if (!EnumDisplayDevices(mi.szDevice, devIdx, ref dd, 0)) break;
           if ((dd.DeviceID ?? "").IndexOf("CRXED00", StringComparison.OrdinalIgnoreCase) >= 0 ||
               (dd.DeviceString ?? "").IndexOf("XENEON EDGE", StringComparison.OrdinalIgnoreCase) >= 0) {
             found = mi.szDevice;
             return false;
           }
-        }
-        int w = rc.Right - rc.Left;
-        int h = rc.Bottom - rc.Top;
-        if (found == null && ((w == 2560 && h == 720) || (w == 720 && h == 2560))) {
-          found = mi.szDevice;
         }
         return true;
       }, IntPtr.Zero);
@@ -360,7 +373,18 @@ namespace EdgeStudioNative {
       }
       dm.dmDisplayOrientation = targetOrient;
       dm.dmFields |= 0x00000080 | 0x00080000 | 0x00100000;
-      return ChangeDisplaySettingsEx(dev, ref dm, IntPtr.Zero, 0, IntPtr.Zero) == 0;
+      return ChangeDisplaySettingsEx(dev, ref dm, IntPtr.Zero, 0x00000001, IntPtr.Zero) == 0;
+    }
+  }
+
+  public static class DpiHelper {
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    public static void EnablePerMonitorV2() {
+      try {
+        if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+      } catch { }
+      try { SetProcessDPIAware(); } catch { }
     }
   }
 
@@ -407,6 +431,7 @@ namespace EdgeStudioNative {
     }
 
     delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+    static readonly object _guardLock = new object();
     static Thread _guardThread;
     static uint _guardThreadId;
     static IntPtr _hook = IntPtr.Zero;
@@ -450,45 +475,56 @@ namespace EdgeStudioNative {
     }
 
     public static bool SetCursorGuard(bool enable, int left, int top, int right, int bottom) {
-      _edgeRect = new RECT { Left = left, Top = top, Right = right, Bottom = bottom };
-      if (!enable) {
-        _guardActive = false;
-        if (_guardThreadId != 0) PostThreadMessage(_guardThreadId, 0x0012, IntPtr.Zero, IntPtr.Zero);
-        _guardThreadId = 0;
-        return false;
-      }
-      if (_guardActive) return true;
-      GetCursorPos(out _lastMousePt);
-      _guardActive = true;
-      _guardThread = new Thread(() => {
-        _guardThreadId = GetCurrentThreadId();
-        _hookProc = (int code, IntPtr wp, IntPtr lp) => {
-          if (code >= 0 && _guardActive) {
-            var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lp, typeof(MSLLHOOKSTRUCT));
-            bool isTouchInjected = ((ulong)info.dwExtraInfo.ToInt64() & 0xFFFFFF00UL) == 0xFF515700UL;
-            int msg = wp.ToInt32();
-            if (!isTouchInjected && msg == WM_MOUSEMOVE) {
-              _lastMousePt = info.pt;
-            } else if (isTouchInjected && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)) {
-              bool insideEdge = info.pt.X >= _edgeRect.Left && info.pt.X <= _edgeRect.Right &&
-                                info.pt.Y >= _edgeRect.Top && info.pt.Y <= _edgeRect.Bottom;
-              if (insideEdge) {
-                var restore = _lastMousePt;
-                ThreadPool.QueueUserWorkItem(_ => { Thread.Sleep(4); SetCursorPos(restore.X, restore.Y); });
+      lock (_guardLock) {
+        _edgeRect = new RECT { Left = left, Top = top, Right = right, Bottom = bottom };
+        if (!enable) {
+          _guardActive = false;
+          uint tid = _guardThreadId;
+          Thread t = _guardThread;
+          if (tid != 0) PostThreadMessage(tid, 0x0012, IntPtr.Zero, IntPtr.Zero);
+          if (t != null && t.IsAlive) t.Join(500);
+          _guardThread = null;
+          _guardThreadId = 0;
+          return false;
+        }
+        if (_guardActive && _guardThread != null && _guardThread.IsAlive) return true;
+        GetCursorPos(out _lastMousePt);
+        _guardActive = true;
+        using (var started = new ManualResetEvent(false)) {
+          _guardThread = new Thread(() => {
+            _guardThreadId = GetCurrentThreadId();
+            _hookProc = (int code, IntPtr wp, IntPtr lp) => {
+              if (code >= 0 && _guardActive) {
+                var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lp, typeof(MSLLHOOKSTRUCT));
+                bool isTouchInjected = ((ulong)info.dwExtraInfo.ToInt64() & 0xFFFFFF00UL) == 0xFF515700UL;
+                int msg = wp.ToInt32();
+                if (!isTouchInjected && msg == WM_MOUSEMOVE) {
+                  _lastMousePt = info.pt;
+                } else if (isTouchInjected && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)) {
+                  RECT r = _edgeRect;
+                  bool insideEdge = info.pt.X >= r.Left && info.pt.X <= r.Right &&
+                                    info.pt.Y >= r.Top && info.pt.Y <= r.Bottom;
+                  if (insideEdge) {
+                    var restore = _lastMousePt;
+                    ThreadPool.QueueUserWorkItem(_ => { Thread.Sleep(4); SetCursorPos(restore.X, restore.Y); });
+                  }
+                }
               }
-            }
-          }
-          return CallNextHookEx(_hook, code, wp, lp);
-        };
-        _hook = SetWindowsHookEx(WH_MOUSE_LL, _hookProc, GetModuleHandle(null), 0);
-        MSG m;
-        while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) { }
-        if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook);
-        _hook = IntPtr.Zero;
-      });
-      _guardThread.IsBackground = true;
-      _guardThread.Start();
-      return true;
+              return CallNextHookEx(_hook, code, wp, lp);
+            };
+            _hook = SetWindowsHookEx(WH_MOUSE_LL, _hookProc, GetModuleHandle(null), 0);
+            started.Set();
+            MSG m;
+            while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) { }
+            if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook);
+            _hook = IntPtr.Zero;
+          });
+          _guardThread.IsBackground = true;
+          _guardThread.Start();
+          started.WaitOne(500);
+        }
+        return true;
+      }
     }
   }
 
@@ -509,7 +545,7 @@ namespace EdgeStudioNative {
     int GetState(out int state);
   }
   [StructLayout(LayoutKind.Sequential)] struct PROPERTYKEY { public Guid fmtid; public uint pid; }
-  [StructLayout(LayoutKind.Explicit)] struct PROPVARIANT { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr pwsz; }
+  [StructLayout(LayoutKind.Explicit, Size = 24)] struct PROPVARIANT { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr pwsz; }
   [Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
   interface IPropertyStore {
     int GetCount(out uint c); int GetAt(uint i, out PROPERTYKEY pk); int GetValue(ref PROPERTYKEY k, out PROPVARIANT pv);
@@ -522,7 +558,7 @@ namespace EdgeStudioNative {
     int GetMasterVolumeLevel(out float db); int GetMasterVolumeLevelScalar(out float lvl);
     int SetChannelVolumeLevel(uint ch, float db, ref Guid ctx); int SetChannelVolumeLevelScalar(uint ch, float lvl, ref Guid ctx);
     int GetChannelVolumeLevel(uint ch, out float db); int GetChannelVolumeLevelScalar(uint ch, out float lvl);
-    int SetMute(bool m, ref Guid ctx); int GetMute(out bool m);
+    int SetMute([MarshalAs(UnmanagedType.Bool)] bool m, ref Guid ctx); int GetMute([MarshalAs(UnmanagedType.Bool)] out bool m);
   }
   [Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
   interface IAudioMeterInformation { int GetPeakValue(out float peak); }
@@ -565,20 +601,22 @@ namespace EdgeStudioNative {
     int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
     int GetProcessId(out uint pid);
     int IsSystemSoundsSession();
-    int SetDuckingPreference(bool optOut);
+    int SetDuckingPreference([MarshalAs(UnmanagedType.Bool)] bool optOut);
   }
   [Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
   interface ISimpleAudioVolume {
     int SetMasterVolume(float lvl, ref Guid ctx);
     int GetMasterVolume(out float lvl);
-    int SetMute(bool mute, ref Guid ctx);
-    int GetMute(out bool mute);
+    int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid ctx);
+    int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
   }
 
   public static class PassiveAudio {
     static string Esc(string s) {
       return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
     }
+
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pvar);
 
     static string ReadFriendlyName(IMMDevice dev) {
       try {
@@ -587,7 +625,11 @@ namespace EdgeStudioNative {
         var key = new PROPERTYKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
         PROPVARIANT pv;
         ps.GetValue(ref key, out pv);
-        return pv.pwsz != IntPtr.Zero ? Marshal.PtrToStringUni(pv.pwsz) : "Unknown Device";
+        try {
+          return pv.pwsz != IntPtr.Zero ? Marshal.PtrToStringUni(pv.pwsz) : "Unknown Device";
+        } finally {
+          PropVariantClear(ref pv);
+        }
       } catch { return "Unknown Device"; }
     }
 
@@ -607,7 +649,7 @@ namespace EdgeStudioNative {
       float peak = 0; ((IAudioMeterInformation)mo).GetPeakValue(out peak);
       bool sonoraDsp = name.IndexOf("Sonora", StringComparison.OrdinalIgnoreCase) >= 0 ||
                        name.IndexOf("VB-Audio", StringComparison.OrdinalIgnoreCase) >= 0;
-      return string.Format("{{\"name\":\"{0}\",\"id\":\"{1}\",\"volume\":{2},\"muted\":{3},\"peak\":{4},\"sonoraDspActive\":{5}}}",
+      return string.Format(CultureInfo.InvariantCulture, "{{\"name\":\"{0}\",\"id\":\"{1}\",\"volume\":{2},\"muted\":{3},\"peak\":{4},\"sonoraDspActive\":{5}}}",
         Esc(name), Esc(id),
         Math.Round(lvl * 100), mute ? "true" : "false", Math.Round(peak, 3), sonoraDsp ? "true" : "false");
     }
@@ -641,7 +683,7 @@ namespace EdgeStudioNative {
             bool isSonora = name.IndexOf("Sonora", StringComparison.OrdinalIgnoreCase) >= 0;
             if (!first) sb.Append(",");
             first = false;
-            sb.AppendFormat("{{\"id\":\"{0}\",\"pid\":{1},\"name\":\"{2}\",\"volume\":{3},\"muted\":{4},\"isSonora\":{5}}}",
+            sb.AppendFormat(CultureInfo.InvariantCulture, "{{\"id\":\"{0}\",\"pid\":{1},\"name\":\"{2}\",\"volume\":{3},\"muted\":{4},\"isSonora\":{5}}}",
               Esc(string.IsNullOrEmpty(sid) ? name : sid), pid, Esc(name), Math.Round(vol * 100), mute ? "true" : "false", isSonora ? "true" : "false");
           } catch { }
         }
@@ -724,6 +766,7 @@ namespace EdgeStudioNative {
 '@
 
 Add-Type -TypeDefinition $CSharpBridge -Language CSharp
+[EdgeStudioNative.DpiHelper]::EnablePerMonitorV2()
 
 function Get-DigimonStatus {
   $digimonPath = 'HKLM:\SOFTWARE\Microsoft\Wisp\Pen\Digimon'
@@ -832,96 +875,142 @@ function Get-NowPlayingArtwork {
   } catch { return @{ base64 = $null } }
 }
 
-$script:DiskCache = $null
-$script:DiskCacheAt = [datetime]::MinValue
+$script:SelfPid = $PID
+$script:ParentPid = 0
+try { $script:ParentPid = [int](Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).ParentProcessId } catch {}
+
+$script:TelemTick = 0
+$script:CpuCache = 0
+$script:OsCache = $null
+$script:DiskCache = @()
+$script:SysVolCache = $null
+$script:NetCache = $null
+$script:SensorsCache = @{ source = $null; cpuTempC = $null; fans = @(); gpu = $null }
+$script:GpuCache = @()
+$script:GpuNameCache = $null
+$script:ProcsCache = @()
+
+function ConvertTo-NullableDouble([string]$Raw) {
+  if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+  $clean = ($Raw.Trim() -replace '[^0-9.+-]', '')
+  if ([string]::IsNullOrWhiteSpace($clean)) { return $null }
+  $val = 0.0
+  if ([double]::TryParse($clean, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)) {
+    return $val
+  }
+  return $null
+}
 
 function Get-TelemetrySnapshot {
-  $cpuLoad = 0
-  try { $cpuLoad = [int](Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average } catch {}
-  $os = $null
-  try { $os = Get-CimInstance Win32_OperatingSystem } catch {}
+  $script:TelemTick++
+  $tick = $script:TelemTick
+
+  if ($tick % 10 -eq 1) {
+    try { $script:CpuCache = [int](Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average } catch {}
+  }
+  $cpuLoad = $script:CpuCache
+
+  if ($tick % 3 -eq 1 -or $null -eq $script:OsCache) {
+    try { $script:OsCache = Get-CimInstance Win32_OperatingSystem } catch {}
+  }
+  $os = $script:OsCache
   $ramTotalGb = if ($os) { [math]::Round($os.TotalVisibleMemorySize / 1MB, 2) } else { 0 }
   $ramFreeGb = if ($os) { [math]::Round($os.FreePhysicalMemory / 1MB, 2) } else { 0 }
   $ramUsedPct = if ($ramTotalGb -gt 0) { [math]::Round((($ramTotalGb - $ramFreeGb) / $ramTotalGb) * 100, 1) } else { 0 }
 
-  $disks = @()
-  if ($script:DiskCache -and ((Get-Date) - $script:DiskCacheAt).TotalSeconds -lt 30) { $disks = $script:DiskCache } else {
-  try {
-    Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
-      $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
-      $disks += @{
-        model = $_.FriendlyName
-        mediaType = [string]$_.MediaType
-        healthStatus = [string]$_.HealthStatus
-        sizeGb = [math]::Round($_.Size / 1GB, 0)
-        tempC = if ($rel -and $rel.Temperature) { [int]$rel.Temperature } else { $null }
-        wearPct = if ($rel -and $rel.Wear -ne $null) { [int]$rel.Wear } else { $null }
-        readErrors = if ($rel -and $rel.ReadErrorsUncorrected -ne $null) { [int]$rel.ReadErrorsUncorrected } else { 0 }
-      }
-    }
-  } catch {}
-  $script:DiskCache = $disks
-  $script:DiskCacheAt = Get-Date
-  }
-
-  $systemVolume = $null
-  try {
-    $vol = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($env:SystemDrive)'"
-    if ($vol -and $vol.Size -gt 0) {
-      $systemVolume = @{ freePct = [math]::Round(($vol.FreeSpace / $vol.Size) * 100, 1); usedGb = [math]::Round(($vol.Size - $vol.FreeSpace) / 1GB, 1) }
-    }
-  } catch {}
-
-  $net = $null
-  try {
-    $stats = Get-NetAdapterStatistics -ErrorAction Stop
-    $net = @{ rxBytes = [double]($stats | Measure-Object -Property ReceivedBytes -Sum).Sum; txBytes = [double]($stats | Measure-Object -Property SentBytes -Sum).Sum }
-  } catch {}
-
-  $sensors = Get-HardwareSensors
-
-  $gpus = @()
-  if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+  if ($tick % 20 -eq 1) {
+    $disks = @()
     try {
-      $smi = & nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed --format=csv,noheader,nounits 2>$null
-      foreach ($line in $smi) {
-        $parts = $line -split ','
-        if ($parts.Count -ge 7) {
-          $gpus += @{
-            name = $parts[0].Trim()
-            loadPct = [double]$parts[1].Trim()
-            vramUsedMb = [double]$parts[2].Trim()
-            vramTotalMb = [double]$parts[3].Trim()
-            tempC = [double]$parts[4].Trim()
-            powerW = [double]$parts[5].Trim()
-            fanPct = [double]($parts[6].Trim() -replace '[^0-9.]', '')
-          }
+      Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
+        $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+        $disks += @{
+          model = $_.FriendlyName
+          mediaType = [string]$_.MediaType
+          healthStatus = [string]$_.HealthStatus
+          sizeGb = [math]::Round($_.Size / 1GB, 0)
+          tempC = if ($rel -and $rel.Temperature) { [int]$rel.Temperature } else { $null }
+          wearPct = if ($rel -and $rel.Wear -ne $null) { [int]$rel.Wear } else { $null }
+          readErrors = if ($rel -and $rel.ReadErrorsUncorrected -ne $null) { [int]$rel.ReadErrorsUncorrected } else { 0 }
         }
       }
     } catch {}
+    $script:DiskCache = $disks
+
+    try {
+      $vol = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($env:SystemDrive)'"
+      if ($vol -and $vol.Size -gt 0) {
+        $script:SysVolCache = @{ freePct = [math]::Round(($vol.FreeSpace / $vol.Size) * 100, 1); usedGb = [math]::Round(($vol.Size - $vol.FreeSpace) / 1GB, 1) }
+      }
+    } catch {}
   }
-  if ($gpus.Count -eq 0 -and $sensors.gpu) {
-    $gpuName = 'GPU'
-    try { $gpuName = (Get-CimInstance Win32_VideoController | Select-Object -First 1).Name } catch {}
-    $gpus += @{ name = $gpuName; loadPct = $sensors.gpu.loadPct; tempC = $sensors.gpu.tempC; powerW = $sensors.gpu.powerW; vramUsedMb = $null; vramTotalMb = $null; fanPct = $null }
+  $disks = $script:DiskCache
+  $systemVolume = $script:SysVolCache
+
+  $net = $null
+  if ($tick % 2 -eq 1) {
+    try {
+      $stats = Get-NetAdapterStatistics -ErrorAction Stop
+      $script:NetCache = @{ rxBytes = [double]($stats | Measure-Object -Property ReceivedBytes -Sum).Sum; txBytes = [double]($stats | Measure-Object -Property SentBytes -Sum).Sum }
+    } catch {}
+    $net = $script:NetCache
   }
 
-  $procs = @()
-  try {
-    Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 | ForEach-Object {
-      $procs += @{
-        pid = $_.Id
-        name = $_.ProcessName
-        ramMb = [math]::Round($_.WorkingSet64 / 1MB, 1)
-        cpuSec = [math]::Round($_.CPU, 1)
-      }
+  if ($tick % 3 -eq 1) {
+    $script:SensorsCache = Get-HardwareSensors
+
+    $gpus = @()
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+      try {
+        $smi = & nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed --format=csv,noheader,nounits 2>$null
+        foreach ($line in $smi) {
+          $parts = $line -split ','
+          if ($parts.Count -ge 7) {
+            $gpus += @{
+              name = $parts[0].Trim()
+              loadPct = ConvertTo-NullableDouble $parts[1]
+              vramUsedMb = ConvertTo-NullableDouble $parts[2]
+              vramTotalMb = ConvertTo-NullableDouble $parts[3]
+              tempC = ConvertTo-NullableDouble $parts[4]
+              powerW = ConvertTo-NullableDouble $parts[5]
+              fanPct = ConvertTo-NullableDouble $parts[6]
+            }
+          }
+        }
+      } catch {}
     }
-  } catch {}
+    if ($gpus.Count -eq 0 -and $script:SensorsCache.gpu) {
+      if (-not $script:GpuNameCache) {
+        $script:GpuNameCache = 'GPU'
+        try { $script:GpuNameCache = (Get-CimInstance Win32_VideoController | Select-Object -First 1).Name } catch {}
+      }
+      $sg = $script:SensorsCache.gpu
+      $gpus += @{ name = $script:GpuNameCache; loadPct = $sg.loadPct; tempC = $sg.tempC; powerW = $sg.powerW; vramUsedMb = $null; vramTotalMb = $null; fanPct = $null }
+    }
+    $script:GpuCache = $gpus
+
+    $procs = @()
+    try {
+      Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 | ForEach-Object {
+        $procs += @{
+          pid = $_.Id
+          name = $_.ProcessName
+          ramMb = [math]::Round($_.WorkingSet64 / 1MB, 1)
+          cpuSec = [math]::Round($_.CPU, 1)
+        }
+      }
+    } catch {}
+    $script:ProcsCache = $procs
+  }
+  $sensors = $script:SensorsCache
+  $gpus = $script:GpuCache
+  $procs = $script:ProcsCache
 
   $sonoraRunning = [bool](Get-Process -Name 'Sonora' -ErrorAction SilentlyContinue)
-  $audioJson = '{}'
-  try { $audioJson = [EdgeStudioNative.PassiveAudio]::GetDefaultEndpointSummary() } catch {}
-  $audioObj = $audioJson | ConvertFrom-Json
+  $audioObj = [pscustomobject]@{ sonoraDspActive = $false; name = '' }
+  try {
+    $audioJson = [EdgeStudioNative.PassiveAudio]::GetDefaultEndpointSummary()
+    if ($audioJson) { $audioObj = $audioJson | ConvertFrom-Json }
+  } catch {}
 
   return @{
     platform = 'win32'
@@ -999,8 +1088,10 @@ function Invoke-RpcMethod([string]$Method, $Params) {
       return @{ ok = $ok }
     }
     'audio_get_sessions' {
-      $summary = [EdgeStudioNative.PassiveAudio]::GetDefaultEndpointSummary() | ConvertFrom-Json
-      $sessions = [EdgeStudioNative.PassiveAudio]::GetActiveSessionsJson() | ConvertFrom-Json
+      $summary = $null
+      $sessions = @()
+      try { $summary = [EdgeStudioNative.PassiveAudio]::GetDefaultEndpointSummary() | ConvertFrom-Json } catch {}
+      try { $sessions = [EdgeStudioNative.PassiveAudio]::GetActiveSessionsJson() | ConvertFrom-Json } catch {}
       return @{ default = $summary; sessions = @($sessions) }
     }
     'audio_set_session' {
@@ -1013,9 +1104,11 @@ function Invoke-RpcMethod([string]$Method, $Params) {
     }
     'process_terminate' {
       $targetPid = [int]$Params.pid
-      if ($targetPid -le 4) { throw "Refusing to terminate protected system PID $targetPid" }
+      if ($targetPid -le 4 -or $targetPid -eq $script:SelfPid -or ($script:ParentPid -gt 0 -and $targetPid -eq $script:ParentPid)) {
+        throw "Refusing to terminate protected PID $targetPid"
+      }
       $proc = Get-Process -Id $targetPid -ErrorAction Stop
-      $blocked = @('csrss', 'lsass', 'wininit', 'services', 'svchost', 'explorer', 'smss', 'winlogon')
+      $blocked = @('csrss', 'lsass', 'wininit', 'services', 'svchost', 'explorer', 'smss', 'winlogon', 'edge studio')
       if ($blocked -contains $proc.ProcessName.ToLowerInvariant()) {
         throw "Refusing to terminate protected Windows process '$($proc.ProcessName)'"
       }

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, globalShortcut, screen, ipcMain, nativeImage, dialog } = require('electron');
+const { app, BrowserWindow, Tray, Menu, globalShortcut, screen, ipcMain, nativeImage, dialog, shell, session } = require('electron');
 const path = require('node:path');
 
 let server = null;
@@ -6,22 +6,60 @@ let cockpitWin = null;
 let controlWin = null;
 let tray = null;
 let quitting = false;
+let pendingOpen = false;
+let currentIsEdge = false;
+let recreatingCockpit = false;
+let relayoutTimer = null;
+const hiddenLaunch = process.argv.includes('--hidden');
 
 // Only one copy may run: a second launch would fight over port 47890.
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_e, argv) => {
+    if (quitting || (Array.isArray(argv) && argv.includes('--hidden'))) return;
     if (server) openControlCenter();
+    else pendingOpen = true;
   });
 }
 if (process.platform === 'win32') app.setAppUserModelId('com.edgestudio.app');
 
+// Keep windows locked to our local server; open external http(s) links in the default browser.
+app.on('web-contents-created', (_e, wc) => {
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url) && !(server && url.startsWith(server.url))) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+  wc.on('will-navigate', (e, url) => {
+    let u;
+    try {
+      u = new URL(url);
+    } catch {
+      e.preventDefault();
+      return;
+    }
+    if (!server || u.origin !== new URL(server.url).origin) {
+      e.preventDefault();
+      if (/^https?:/i.test(url)) shell.openExternal(url).catch(() => {});
+      return;
+    }
+    if (cockpitWin && !cockpitWin.isDestroyed() && wc === cockpitWin.webContents && u.pathname !== '/cockpit') {
+      e.preventDefault();
+      if (u.pathname === '/control') openControlCenter();
+    } else if (controlWin && !controlWin.isDestroyed() && wc === controlWin.webContents && u.pathname === '/cockpit') {
+      e.preventDefault();
+      showCockpitWindow();
+    }
+  });
+});
+
 /**
  * Where settings, presets and photos live.
- * Installed/portable app → %APPDATA%\Edge Studio\data (survives updates and reinstalls).
- * Running from source (`electron .`) → the same `.xeneon-data` folder `node server.mjs` uses.
+ * Installed/portable app -> %APPDATA%\Edge Studio\data (survives updates and reinstalls).
+ * Running from source (`electron .`) -> the same `.xeneon-data` folder `node server.mjs` uses.
  */
 function resolveDataDir() {
   if (process.env.XENEON_DATA_DIR) return process.env.XENEON_DATA_DIR;
@@ -84,8 +122,29 @@ function getHwndNumber(win) {
   }
 }
 
+async function applyWin32TouchSetup(bounds, allowRetry = true) {
+  if (process.platform !== 'win32' || !currentIsEdge || !cockpitWin || cockpitWin.isDestroyed() || !server) return;
+  try {
+    const hwnd = getHwndNumber(cockpitWin);
+    const p = screen.dipToScreenRect(cockpitWin, bounds);
+    await server.services.bridge.setWindowNoActivate(hwnd, true);
+    await server.services.bridge.setTouchGuard({
+      noActivate: true,
+      cursorGuard: true,
+      rect: { left: p.x, top: p.y, right: p.x + p.width, bottom: p.y + p.height },
+    });
+  } catch (err) {
+    console.warn('Touch guard setup failed:', err?.message || err);
+    if (allowRetry) {
+      const retry = setTimeout(() => { applyWin32TouchSetup(bounds, false); }, 5000);
+      retry.unref?.();
+    }
+  }
+}
+
 async function createCockpitWindow() {
   const { display, isEdge } = findEdgeDisplay();
+  currentIsEdge = isEdge;
   const bounds = isEdge
     ? display.bounds
     // No Edge found: open a normal, movable preview window instead of covering the main screen.
@@ -110,32 +169,37 @@ async function createCockpitWindow() {
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
+      sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false,
+      zoomFactor: 1,
     },
   });
 
+  // Keep the 2560x720 dashboard locked to 100% zoom.
+  cockpitWin.webContents.on('did-finish-load', () => {
+    if (!cockpitWin || cockpitWin.isDestroyed()) return;
+    cockpitWin.webContents.setZoomFactor(1);
+    cockpitWin.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {});
+  });
+  cockpitWin.webContents.on('before-input-event', (e, input) => {
+    if ((input.control || input.meta) && ['+', '=', '-', '_', '0'].includes(input.key)) {
+      e.preventDefault();
+    }
+  });
+
   cockpitWin.once('ready-to-show', async () => {
+    if (!cockpitWin || cockpitWin.isDestroyed()) return;
     if (isEdge) cockpitWin.showInactive();
     else cockpitWin.show();
     if (isEdge && process.platform === 'win32') {
-      try {
-        const hwnd = getHwndNumber(cockpitWin);
-        await server.services.bridge.setWindowNoActivate(hwnd, true);
-        await server.services.bridge.setTouchGuard({
-          noActivate: true,
-          cursorGuard: true,
-          rect: { left: bounds.x, top: bounds.y, right: bounds.x + bounds.width, bottom: bounds.y + bounds.height },
-        });
-      } catch (err) {
-        console.warn('Touch guard setup failed:', err?.message || err);
-      }
+      await applyWin32TouchSetup(bounds, true);
     }
   });
-  // Don't let a stray close (e.g. Alt+F4) kill the dashboard; hide it instead. Ctrl+Alt+X brings it back.
+  // Don't let a stray close (e.g. Alt+F4) kill the dashboard; hide it instead. Ctrl+Alt+Shift+X brings it back.
   cockpitWin.on('close', (e) => {
-    if (!quitting && tray) {
+    if (!quitting && !recreatingCockpit && tray) {
       e.preventDefault();
       cockpitWin.hide();
     }
@@ -161,16 +225,63 @@ function openControlCenter() {
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
+      sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
     },
+  });
+  // Chromium shares zoom per origin by default; keep the dashboard pinned at 100% if Control Center zooms.
+  controlWin.webContents.on('zoom-changed', () => {
+    if (cockpitWin && !cockpitWin.isDestroyed()) cockpitWin.webContents.setZoomFactor(1);
   });
   controlWin.loadURL(`${server.url}/control`).catch(() => {});
 }
 
 function applyGeometryToWindow(layout) {
   if (!cockpitWin || cockpitWin.isDestroyed() || !layout?.cockpit) return;
-  cockpitWin.setBounds(layout.cockpit);
+  let r = { ...layout.cockpit };
+  if (currentIsEdge) {
+    const eb = findEdgeDisplay().display.bounds;
+    const width = Math.min(r.width, eb.width);
+    const height = Math.min(r.height, eb.height);
+    const x = Math.max(eb.x, Math.min(r.x, eb.x + eb.width - width));
+    const y = Math.max(eb.y, Math.min(r.y, eb.y + eb.height - height));
+    r = { x, y, width, height };
+  }
+  cockpitWin.setBounds(r);
+}
+
+function scheduleDisplayRelayout() {
+  clearTimeout(relayoutTimer);
+  relayoutTimer = setTimeout(async () => {
+    if (quitting || !server) return;
+    const { display, isEdge } = findEdgeDisplay();
+    if (currentIsEdge && !isEdge) {
+      currentIsEdge = false;
+      if (cockpitWin && !cockpitWin.isDestroyed()) cockpitWin.hide();
+      if (process.platform === 'win32') {
+        server.services.bridge.setTouchGuard({ cursorGuard: false, rect: { left: 0, top: 0, right: 0, bottom: 0 } }).catch(() => {});
+      }
+      return;
+    }
+    if (!currentIsEdge && isEdge) {
+      recreatingCockpit = true;
+      try {
+        if (cockpitWin && !cockpitWin.isDestroyed()) cockpitWin.destroy();
+      } finally {
+        recreatingCockpit = false;
+      }
+      await createCockpitWindow();
+      return;
+    }
+    if (isEdge && cockpitWin && !cockpitWin.isDestroyed()) {
+      const layout = server.services.sonora.setEdgeBounds(display.bounds);
+      applyGeometryToWindow(layout);
+      if (!cockpitWin.isVisible()) cockpitWin.showInactive();
+      await applyWin32TouchSetup(display.bounds, true);
+    }
+  }, 500);
+  relayoutTimer.unref?.();
 }
 
 function safely(fn) {
@@ -184,11 +295,48 @@ function safely(fn) {
   };
 }
 
+function showCockpitWindow() {
+  if (!cockpitWin || cockpitWin.isDestroyed()) return;
+  if (cockpitWin.isFocusable()) cockpitWin.show();
+  else cockpitWin.showInactive();
+}
+
+function toggleCockpit() {
+  if (!cockpitWin || cockpitWin.isDestroyed()) return;
+  if (cockpitWin.isVisible()) cockpitWin.hide();
+  else showCockpitWindow();
+}
+
 async function startApp() {
   appIcon = createAppIcon();
+
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => {
+    cb(permission === 'clipboard-sanitized-write');
+  });
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => (
+    permission === 'clipboard-sanitized-write'
+  ));
+
+  if (app.isPackaged) Menu.setApplicationMenu(null);
+
   const { createXeneonServer } = await import('../server/api-server.mjs');
+  const { AutostartManager, defaultLauncher } = await import('../core/autostart.mjs');
+
+  let autostart;
+  if (process.platform === 'win32' && app.isPackaged) {
+    const launcher = defaultLauncher();
+    autostart = new AutostartManager({
+      launcher,
+      supported: true,
+      loginItemAdapter: {
+        get: () => Boolean(app.getLoginItemSettings({ path: launcher, args: ['--hidden'] }).openAtLogin),
+        set: (openAtLogin) => app.setLoginItemSettings({ openAtLogin, path: launcher, args: ['--hidden'] }),
+      },
+    });
+  }
+
   try {
-    server = await createXeneonServer({ dataDir: resolveDataDir() });
+    server = await createXeneonServer({ dataDir: resolveDataDir(), autostart });
   } catch (err) {
     console.error('Edge Studio could not start:', err?.message || err);
     dialog.showErrorBox('Edge Studio could not start', String(err?.message || err));
@@ -197,10 +345,7 @@ async function startApp() {
     return;
   }
 
-  await createCockpitWindow();
-  openControlCenter();
-
-  // Tray
+  // Create tray before windows so `--hidden` login starts stay quietly in the tray.
   try {
     tray = new Tray(appIcon);
   } catch {
@@ -220,39 +365,65 @@ async function startApp() {
     ]));
   }
 
-  // Non-colliding global hotkeys (never touches Sonora's Ctrl+Shift+G)
+  await createCockpitWindow();
+  if (!hiddenLaunch || !tray || pendingOpen) {
+    pendingOpen = false;
+    openControlCenter();
+  }
+
+  screen.on('display-added', scheduleDisplayRelayout);
+  screen.on('display-removed', scheduleDisplayRelayout);
+  screen.on('display-metrics-changed', scheduleDisplayRelayout);
+
+  // Global hotkeys use Ctrl+Alt+Shift to avoid AltGr collisions on European keyboards
+  // and never touch Sonora's Ctrl+Shift+G.
   const hotkeys = {
-    'CommandOrControl+Alt+X': () => toggleCockpit(),
-    'CommandOrControl+Alt+P': safely(() => server.services.presets.cyclePreset()),
-    'CommandOrControl+Alt+B': safely(async () => {
+    'CommandOrControl+Alt+Shift+X': () => toggleCockpit(),
+    'CommandOrControl+Alt+Shift+P': safely(() => server.services.presets.cyclePreset()),
+    'CommandOrControl+Alt+Shift+B': safely(async () => {
       const st = await server.services.hw.getStatus();
       if (st.readable.powerMode === 'on') await server.services.hw.blank('standby');
       else await server.services.hw.unblank();
     }),
-    'CommandOrControl+Alt+L': () => cockpitWin?.webContents.send('toggle-touch-lock'),
+    'CommandOrControl+Alt+Shift+L': () => cockpitWin?.webContents.send('toggle-touch-lock'),
   };
+  const failedHotkeys = [];
   for (const [accel, fn] of Object.entries(hotkeys)) {
-    if (!globalShortcut.register(accel, fn)) console.warn(`Hotkey ${accel} is taken by another app`);
+    if (!globalShortcut.register(accel, fn)) {
+      failedHotkeys.push(accel);
+      console.warn(`Hotkey ${accel} is taken by another app`);
+    }
+  }
+  if (tray && failedHotkeys.length) {
+    tray.setToolTip(`Edge Studio (some hotkeys unavailable: ${failedHotkeys.join(', ')})`);
   }
 
   ipcMain.handle('open-control-center', () => { openControlCenter(); return true; });
+  ipcMain.handle('show-cockpit', () => { showCockpitWindow(); return true; });
   ipcMain.handle('set-geometry', (_e, mode) => {
     const layout = server.services.sonora.setLayoutMode(mode);
     applyGeometryToWindow(layout);
     return layout;
   });
+  ipcMain.handle('cockpit-keyboard', async (e, on) => {
+    if (!cockpitWin || cockpitWin.isDestroyed() || e.sender !== cockpitWin.webContents) return false;
+    if (!currentIsEdge) return true;
+    const want = Boolean(on);
+    if (process.platform === 'win32') {
+      await server.services.bridge.setWindowNoActivate(getHwndNumber(cockpitWin), !want).catch(() => {});
+    }
+    cockpitWin.setFocusable(want);
+    cockpitWin.setSkipTaskbar(true);
+    if (want) cockpitWin.focus();
+    else cockpitWin.blur();
+    return true;
+  });
   ipcMain.handle('get-server-url', () => server.url);
-}
-
-function toggleCockpit() {
-  if (!cockpitWin || cockpitWin.isDestroyed()) return;
-  if (cockpitWin.isVisible()) cockpitWin.hide();
-  else if (cockpitWin.isFocusable()) cockpitWin.show();
-  else cockpitWin.showInactive();
 }
 
 if (gotSingleInstanceLock) {
   app.whenReady().then(startApp).catch((err) => {
+    console.error('Edge Studio could not start:', err?.stack || err);
     dialog.showErrorBox('Edge Studio could not start', String(err?.stack || err));
     app.exit(1);
   });
@@ -268,6 +439,7 @@ app.on('before-quit', (e) => {
   if (quitting || !server) { quitting = true; return; }
   e.preventDefault();
   quitting = true;
+  clearTimeout(relayoutTimer);
   globalShortcut.unregisterAll();
   const done = () => app.exit(0);
   const timer = setTimeout(done, 3000);
