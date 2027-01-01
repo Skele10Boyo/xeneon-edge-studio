@@ -1,3 +1,5 @@
+import { themeColors } from './ui-common.mjs';
+
 export function drawSparkline(canvas, values, { color = '#f59e0b', max = 100, secondary = null, color2 = '#38bdf8' } = {}) {
   if (!canvas) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -84,9 +86,8 @@ export function drawRadialGauge(canvas, score, color = '#10b981') {
   ctx.arc(cx, cy, r, start, start + span * pct);
   ctx.stroke();
 
-  const cs = getComputedStyle(canvas);
-  const textCol = cs.getPropertyValue('--text').trim() || '#eef2f7';
-  const mutedCol = cs.getPropertyValue('--muted').trim() || '#8b98ae';
+  const textCol = themeColors.text || '#eef2f7';
+  const mutedCol = themeColors.muted || '#8b98ae';
   ctx.fillStyle = textCol;
   ctx.font = '800 22px Inter, Segoe UI, sans-serif';
   ctx.textAlign = 'center';

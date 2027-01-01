@@ -1,6 +1,6 @@
 import { AMBIENT_LAYERS, SOUNDBOARD_PADS, soundEngine } from './sound-engine.mjs';
 import { AMBIENT_SCENES, ambientArt } from './ambient-art.mjs';
-import { esc, fmtMmSs, tileHdr, emptyState as emptyBox } from './ui-common.mjs';
+import { esc, fmtMmSs, tileHdr, emptyState as emptyBox, themeColors, safeHex, confirmTap } from './ui-common.mjs';
 
 export const DESK_SYNC_WIDGETS = new Set([
   'todo-checklist',
@@ -278,6 +278,11 @@ export function renderDeskWidget(widgetId, rowSpan, s) {
         ...ics.map((e) => ({ ...e, isLocal: false })),
       ].sort((a, b) => String(a.startIso || a.start || '').localeCompare(String(b.startIso || b.start || '')));
       const fmtWhen = (e) => {
+        if (e.allDay) {
+          if (e.activeNow || e.startsInMinutes <= 0) return 'Today · All day';
+          const d = new Date(e.startIso || e.start);
+          return Number.isNaN(d.getTime()) ? 'All day' : `${d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} · All day`;
+        }
         if (e.startsInMinutes <= 0) return 'now';
         if (e.startsInMinutes < 60) return `in ${e.startsInMinutes}m`;
         const d = new Date(e.startIso || e.start);
@@ -554,7 +559,7 @@ export function renderDeskWidget(widgetId, rowSpan, s) {
         return `${tileHdr('Audio Pad', tabs)}
           <div class="tile-body">
             <div class="sound-pads">
-              ${SOUNDBOARD_PADS.map((p) => `<button class="deck-key pad-key" style="border-color:${p.color}66;box-shadow:inset 0 0 18px ${p.color}22" data-snd-pad="${p.id}"><span class="d-ico">${p.icon}</span><span>${p.label}</span></button>`).join('')}
+              ${SOUNDBOARD_PADS.map((p) => { const pc = safeHex(p.color, '#38bdf8'); return `<button class="deck-key pad-key" style="border-color:${pc}66;box-shadow:inset 0 0 18px ${pc}22" data-snd-pad="${p.id}"><span class="d-ico">${p.icon}</span><span>${p.label}</span></button>`; }).join('')}
             </div>
             <div class="inline-form">
               <label class="btn btn-xs" style="cursor:pointer;">Load clip<input type="file" accept="audio/*" data-snd-file="1" hidden></label>
@@ -592,18 +597,24 @@ export function renderDeskWidget(widgetId, rowSpan, s) {
               <button class="btn btn-xs primary" type="submit">Add</button>
             </form>` : ''}
           <div class="counter-grid ${rowSpan === 1 ? 'compact' : ''}">
-            ${counters.map((c) => `
-              <div class="counter-card" style="border-color:${esc(c.color)}55;">
+            ${counters.map((c) => {
+              const col = safeHex(c.color, '#38bdf8');
+              return `
+              <div class="counter-card" style="border-color:${col}55;">
                 <div class="kv-row" style="width:100%;">
                   <span class="ct-label">${esc(c.icon)} ${esc(c.label)}</span>
-                  <button class="btn btn-xs" data-ct-reset="${esc(c.id)}" title="Reset to 0">↺</button>
+                  <span style="display:flex;gap:3px;flex-shrink:0;">
+                    <button class="btn btn-xs" data-ct-reset="${esc(c.id)}" title="Reset to 0">↺</button>
+                    ${counters.length > 1 ? `<button class="btn btn-xs danger" data-ct-del="${esc(c.id)}" title="Delete counter">✕</button>` : ''}
+                  </span>
                 </div>
-                <div class="ct-val mono" style="color:${esc(c.color)};">${c.value}</div>
+                <div class="ct-val mono" style="color:${col};">${c.value}</div>
                 <div class="ct-btns">
                   <button class="btn btn-xs" data-ct-step="${esc(c.id)}" data-delta="-${c.step || 1}">−</button>
                   <button class="btn btn-xs primary" data-ct-step="${esc(c.id)}" data-delta="${c.step || 1}">+</button>
                 </div>
-              </div>`).join('')}
+              </div>`;
+            }).join('')}
           </div>
         </div>`;
     }
@@ -695,7 +706,10 @@ export function bindDeskHandlers({ api, toast, getSnapshot, setDesk, renderGrid,
       toast('Reminder added');
     };
   });
-  on('[data-ev-del]', 'onclick', (b) => callDesk('/api/desk/events', { action: 'delete', id: b.dataset.evDel }, 'ics-calendar'));
+  on('[data-ev-del]', 'onclick', (b) => {
+    if (!confirmTap(b, '?')) return;
+    return callDesk('/api/desk/events', { action: 'delete', id: b.dataset.evDel }, 'ics-calendar');
+  });
 
   // Tasks & Habits
   document.querySelectorAll('[data-todo-form]').forEach((form) => {
@@ -708,8 +722,14 @@ export function bindDeskHandlers({ api, toast, getSnapshot, setDesk, renderGrid,
   });
   on('[data-todo-tog]', 'onchange', (c) => callDesk('/api/desk/todos', { action: 'toggle', id: c.dataset.todoTog }, 'todo-checklist'));
   on('[data-todo-pin]', 'onclick', (b) => callDesk('/api/desk/todos', { action: 'pin', id: b.dataset.todoPin }, 'todo-checklist'));
-  on('[data-todo-del]', 'onclick', (b) => callDesk('/api/desk/todos', { action: 'delete', id: b.dataset.todoDel }, 'todo-checklist'));
-  on('[data-todo-clear]', 'onclick', () => callDesk('/api/desk/todos', { action: 'clear-done' }, 'todo-checklist'));
+  on('[data-todo-del]', 'onclick', (b) => {
+    if (!confirmTap(b, '?')) return;
+    return callDesk('/api/desk/todos', { action: 'delete', id: b.dataset.todoDel }, 'todo-checklist');
+  });
+  on('[data-todo-clear]', 'onclick', (b) => {
+    if (!confirmTap(b, 'Sure?')) return;
+    return callDesk('/api/desk/todos', { action: 'clear-done' }, 'todo-checklist');
+  });
   document.querySelectorAll('[data-habit-inc]').forEach((b) => {
     b.onclick = () => callDesk('/api/desk/habits', { action: 'increment', id: b.dataset.habitInc, delta: 1 }, 'todo-checklist').catch((e) => toast(e.message));
     b.oncontextmenu = (e) => {
@@ -784,9 +804,9 @@ export function bindDeskHandlers({ api, toast, getSnapshot, setDesk, renderGrid,
   document.querySelectorAll('[data-wc-slider]').forEach((inp) => {
     inp.oninput = () => {
       local.worldOffsetHours = Number(inp.value);
-      const offEl = document.querySelector('[data-wc-off]');
-      if (offEl) offEl.textContent = `${local.worldOffsetHours > 0 ? '+' : ''}${local.worldOffsetHours}h`;
       const tile = inp.closest('.tile');
+      const offEl = tile?.querySelector('[data-wc-off]');
+      if (offEl) offEl.textContent = `${local.worldOffsetHours > 0 ? '+' : ''}${local.worldOffsetHours}h`;
       const meta = tile?.querySelector('.tile-meta .mono');
       if (meta) meta.textContent = local.worldOffsetHours === 0 ? 'Now' : `${local.worldOffsetHours > 0 ? '+' : ''}${local.worldOffsetHours}h from now`;
       const s = getSnapshot();
@@ -830,7 +850,10 @@ export function bindDeskHandlers({ api, toast, getSnapshot, setDesk, renderGrid,
     renderTile('clipboard-snippets');
     setTimeout(() => { if (local.copiedSnipId === sn.id) { local.copiedSnipId = null; renderTile('clipboard-snippets'); } }, 1500);
   });
-  on('[data-snip-del]', 'onclick', (b) => callDesk('/api/desk/snippets', { action: 'delete', id: b.dataset.snipDel }, 'clipboard-snippets'));
+  on('[data-snip-del]', 'onclick', (b) => {
+    if (!confirmTap(b, '?')) return;
+    return callDesk('/api/desk/snippets', { action: 'delete', id: b.dataset.snipDel }, 'clipboard-snippets');
+  });
 
   // Calculator & Converter
   on('[data-calc-tab]', 'onclick', (b) => { local.calcTab = b.dataset.calcTab; renderTile('quick-calc'); });
@@ -839,8 +862,9 @@ export function bindDeskHandlers({ api, toast, getSnapshot, setDesk, renderGrid,
     inp.oninput = () => {
       local.convVal = inp.value;
       const pos = inp.selectionStart;
+      const tileIdx = inp.closest('.tile')?.dataset.tileIdx;
       renderTile('quick-calc');
-      const next = document.querySelector('[data-conv-input]');
+      const next = (tileIdx != null ? document.querySelector(`.tile[data-tile-idx="${tileIdx}"] [data-conv-input]`) : null) || document.querySelector('[data-conv-input]');
       if (next) { next.focus(); try { next.setSelectionRange(pos, pos); } catch {} }
     };
   });
@@ -933,7 +957,15 @@ export function bindDeskHandlers({ api, toast, getSnapshot, setDesk, renderGrid,
     };
   });
   on('[data-ct-step]', 'onclick', (b) => callDesk('/api/desk/counters', { action: 'step', id: b.dataset.ctStep, delta: Number(b.dataset.delta) }, 'tally-counters'));
-  on('[data-ct-reset]', 'onclick', (b) => callDesk('/api/desk/counters', { action: 'reset', id: b.dataset.ctReset }, 'tally-counters'));
+  on('[data-ct-reset]', 'onclick', (b) => {
+    if (!confirmTap(b, '?')) return;
+    return callDesk('/api/desk/counters', { action: 'reset', id: b.dataset.ctReset }, 'tally-counters');
+  });
+  on('[data-ct-del]', 'onclick', async (b) => {
+    if (!confirmTap(b, '?')) return;
+    await callDesk('/api/desk/counters', { action: 'delete', id: b.dataset.ctDel }, 'tally-counters');
+    toast('Counter deleted');
+  });
 
   // Desk Toys & Arcade
   on('[data-arc-tab]', 'onclick', (b) => {
@@ -963,8 +995,8 @@ export function bindDeskHandlers({ api, toast, getSnapshot, setDesk, renderGrid,
       try { localStorage.setItem('edgeStudio.pickItems', local.pickItems); } catch {}
     };
   });
-  on('[data-pick-go]', 'onclick', () => {
-    const inp = document.querySelector('[data-pick-input]');
+  on('[data-pick-go]', 'onclick', (b) => {
+    const inp = b.closest('.tile')?.querySelector('[data-pick-input]') || document.querySelector('[data-pick-input]');
     if (inp) local.pickItems = inp.value;
     const items = local.pickItems.split(',').map((x) => x.trim()).filter(Boolean);
     if (!items.length) return toast('Add at least one choice');
@@ -1013,31 +1045,32 @@ export function bindDeskHandlers({ api, toast, getSnapshot, setDesk, renderGrid,
 
 export function tickDeskWidgets({ api, setDesk, toast, renderTile }) {
   const now = new Date();
-  const big = document.querySelector('[data-clock-big]');
-  if (big) big.textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const fh = document.querySelector('[data-flip-h]');
-  if (fh) {
-    fh.textContent = String(now.getHours() % 12 || 12).padStart(2, '0');
-    const fm = document.querySelector('[data-flip-m]'); if (fm) fm.textContent = String(now.getMinutes()).padStart(2, '0');
-    const fs = document.querySelector('[data-flip-s]'); if (fs) fs.textContent = String(now.getSeconds()).padStart(2, '0');
-    const fa = document.querySelector('[data-flip-ap]'); if (fa) fa.textContent = now.getHours() >= 12 ? 'PM' : 'AM';
+  const bigStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  document.querySelectorAll('[data-clock-big]').forEach((el) => { el.textContent = bigStr; });
+  const fhNodes = document.querySelectorAll('[data-flip-h]');
+  if (fhNodes.length) {
+    const hh = String(now.getHours() % 12 || 12).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    const ap = now.getHours() >= 12 ? 'PM' : 'AM';
+    fhNodes.forEach((el) => { el.textContent = hh; });
+    document.querySelectorAll('[data-flip-m]').forEach((el) => { el.textContent = mm; });
+    document.querySelectorAll('[data-flip-s]').forEach((el) => { el.textContent = ss; });
+    document.querySelectorAll('[data-flip-ap]').forEach((el) => { el.textContent = ap; });
   }
-  const dayBar = document.querySelector('[data-day-bar]');
-  if (dayBar) {
+  const dayBars = document.querySelectorAll('[data-day-bar]');
+  if (dayBars.length) {
     const pct = (((now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds()) / 86400) * 100).toFixed(1);
-    dayBar.style.width = `${pct}%`;
-    const pctTxt = document.querySelector('[data-day-pct]');
-    if (pctTxt) pctTxt.textContent = `${pct}% of day elapsed`;
+    dayBars.forEach((el) => { el.style.width = `${pct}%`; });
+    document.querySelectorAll('[data-day-pct]').forEach((el) => { el.textContent = `${pct}% of day elapsed`; });
   }
 
   let finishedTimer = null;
   for (const tm of local.timers) {
     if (!tm.running || tm.remainingSec <= 0) continue;
     tm.remainingSec = Math.max(0, tm.remainingSec - 1);
-    const val = document.querySelector(`[data-tmr-val="${tm.id}"]`);
-    if (val) val.textContent = fmtMmSs(tm.remainingSec);
-    const bar = document.querySelector(`[data-tmr-bar="${tm.id}"]`);
-    if (bar) bar.style.width = `${(tm.remainingSec / tm.totalSec) * 100}%`;
+    document.querySelectorAll(`[data-tmr-val="${tm.id}"]`).forEach((val) => { val.textContent = fmtMmSs(tm.remainingSec); });
+    document.querySelectorAll(`[data-tmr-bar="${tm.id}"]`).forEach((bar) => { bar.style.width = `${(tm.remainingSec / tm.totalSec) * 100}%`; });
     if (tm.remainingSec === 0) finishedTimer = tm;
   }
   if (finishedTimer) {
@@ -1049,8 +1082,7 @@ export function tickDeskWidgets({ api, setDesk, toast, renderTile }) {
 
   if (local.pomoRunning && local.pomoRemainingSec > 0) {
     local.pomoRemainingSec -= 1;
-    const pr = document.querySelector('[data-pomo-readout]');
-    if (pr) pr.textContent = fmtMmSs(local.pomoRemainingSec);
+    document.querySelectorAll('[data-pomo-readout]').forEach((pr) => { pr.textContent = fmtMmSs(local.pomoRemainingSec); });
     if (local.pomoRemainingSec === 0) {
       soundEngine.playPad('success');
       if (local.pomoPhase === 'focus') {
@@ -1079,10 +1111,9 @@ function drawAnalogClock(canvas) {
     canvas.height = px;
   }
   const ctx = canvas.getContext('2d');
-  const cs = getComputedStyle(document.body);
-  const fg = cs.getPropertyValue('--text').trim() || '#eef2f7';
-  const mu = cs.getPropertyValue('--muted').trim() || '#8b98ae';
-  const ac = cs.getPropertyValue('--accent').trim() || '#f59e0b';
+  const fg = themeColors.text || '#eef2f7';
+  const mu = themeColors.muted || '#8b98ae';
+  const ac = themeColors.accent || '#f59e0b';
   const r = px * 0.44;
   ctx.clearRect(0, 0, px, px);
   ctx.save();
@@ -1152,10 +1183,9 @@ function drawBreaker(canvas, hooks) {
     canvas.height = h;
   }
   const ctx = canvas.getContext('2d');
-  const cs = getComputedStyle(document.body);
-  const ac = cs.getPropertyValue('--accent').trim() || '#f59e0b';
-  const ac2 = cs.getPropertyValue('--accent-2').trim() || '#38bdf8';
-  const fg = cs.getPropertyValue('--text').trim() || '#eef2f7';
+  const ac = themeColors.accent || '#f59e0b';
+  const ac2 = themeColors.accent2 || '#38bdf8';
+  const fg = themeColors.text || '#eef2f7';
 
   if (breaker.status === 'play') {
     breaker.bx += breaker.vx;
@@ -1178,8 +1208,7 @@ function drawBreaker(canvas, hooks) {
         breaker.vy *= -1;
         breaker.score += 10;
         soundEngine.playPad('coin');
-        const hud = document.querySelector('[data-brk-hud]');
-        if (hud) hud.textContent = `Score ${breaker.score} · Lives ${breaker.lives}`;
+        document.querySelectorAll('[data-brk-hud]').forEach((hud) => { hud.textContent = `Score ${breaker.score} · Lives ${breaker.lives}`; });
         break;
       }
     }
@@ -1198,8 +1227,7 @@ function drawBreaker(canvas, hooks) {
         breaker.by = 0.72;
         breaker.vy = -0.011;
       }
-      const hud = document.querySelector('[data-brk-hud]');
-      if (hud) hud.textContent = `Score ${breaker.score} · Lives ${breaker.lives}`;
+      document.querySelectorAll('[data-brk-hud]').forEach((hud) => { hud.textContent = `Score ${breaker.score} · Lives ${breaker.lives}`; });
     }
   }
 
@@ -1234,15 +1262,12 @@ function drawBreaker(canvas, hooks) {
 
 export function drawDeskCanvases(nowSec, hooks) {
   if (local.swRunning) {
-    const sw = document.querySelector('[data-sw-readout]');
-    if (sw) sw.textContent = fmtStopwatch(local.swAccumMs + (Date.now() - local.swStartedAt));
+    const swTxt = fmtStopwatch(local.swAccumMs + (Date.now() - local.swStartedAt));
+    document.querySelectorAll('[data-sw-readout]').forEach((sw) => { sw.textContent = swTxt; });
   }
-  const analog = document.querySelector('[data-analog-clock]');
-  if (analog) drawAnalogClock(analog);
-  const ambTile = document.querySelector('[data-ambient-canvas]');
-  if (ambTile) ambientArt.draw(ambTile, nowSec);
+  document.querySelectorAll('[data-analog-clock]').forEach((analog) => drawAnalogClock(analog));
+  document.querySelectorAll('[data-ambient-canvas]').forEach((ambTile) => ambientArt.draw(ambTile, nowSec));
   const ambFull = document.getElementById('ambientFullscreenCanvas');
   if (ambFull && !ambFull.closest('.hidden')) ambientArt.draw(ambFull, nowSec);
-  const brk = document.querySelector('[data-breaker-canvas]');
-  if (brk) drawBreaker(brk, hooks);
+  document.querySelectorAll('[data-breaker-canvas]').forEach((brk) => drawBreaker(brk, hooks));
 }

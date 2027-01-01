@@ -1,7 +1,7 @@
 {
   "name": "edge-studio",
   "productName": "Edge Studio",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Windows 11 control app for the Corsair Xeneon Edge: display settings, touch dashboard, presets, and PC health monitoring \u2014 no iCUE required.",
   "type": "module",
   "main": "src/electron/main.cjs",
@@ -15,6 +15,7 @@
     "electron": "electron .",
     "test": "node --test tests/*.test.mjs",
     "verify:ui": "node tests/verify-ui.mjs",
+    "verify:beta": "node tests/beta-e2e.mjs",
     "dist:win": "electron-builder --win --x64 --publish never",
     "dist:dir": "electron-builder --dir --publish never"
   },

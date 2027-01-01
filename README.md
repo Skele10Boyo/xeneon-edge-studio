@@ -50,14 +50,19 @@ A Windows 11 app for the **Corsair Xeneon Edge** (14.5" 2560×720 touchscreen) t
 
 ## Getting started
 
-Prebuilt binaries are not attached to GitHub releases yet, so build or run from the source ZIP — it only takes a couple of minutes and needs no admin rights or Developer Mode:
+**Option A — Download ready-to-run Windows builds (recommended)**
+1. Open the [latest GitHub Release](https://github.com/Skele10Boyo/xeneon-edge-studio/releases/latest) and download one of:
+   - **`Edge-Studio-Setup-1.3.3.exe`** — per-user installer (no admin needed, choose folder, shortcuts + clean uninstall)
+   - **`Edge-Studio-Portable-1.3.3.exe`** — standalone portable app (no install needed)
+   - Optional: verify downloads against **`SHA256SUMS.txt`**.
+2. Because the exes are unsigned, Windows SmartScreen may ask the first time: click *More info → Run anyway*.
 
+**Option B — Build or run from source**
 1. Install [Node.js 22.12 or newer](https://nodejs.org) (LTS is fine).
 2. Download this repo (green *Code* button → *Download ZIP*) and **extract the ZIP first** (do not run scripts from inside the ZIP viewer).
 3. Double-click **`Build-Windows-Portable.bat`** to build your own standalone files in `dist\`:
-   - `dist\Edge-Studio-Portable-1.3.2.exe` (no install needed)
-   - `dist\Edge-Studio-Setup-1.3.2.exe` (per-user installer, no admin needed, shortcuts + clean uninstall)
-   Because the exes are unsigned, Windows SmartScreen may ask the first time: click *More info → Run anyway*.
+   - `dist\Edge-Studio-Portable-1.3.3.exe`
+   - `dist\Edge-Studio-Setup-1.3.3.exe`
 4. Or skip building and double-click **`Launch-Edge-Studio.bat`** to run directly from source. On first run it installs the desktop shell (`npm install`). If a built `dist\win-unpacked\Edge Studio.exe` exists, it launches that so your settings folder matches.
 
 Without the display connected, the app runs in demo mode so you can explore it. If the Edge isn't detected, the dashboard opens as a normal window on your main monitor instead. Edge Studio runs in the tray. Closing the dashboard hides it, and you can quit from the tray menu. Launching it a second time just opens Control Center.

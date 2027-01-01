@@ -3,15 +3,96 @@
  * Open-Meteo weather, RFC-5545 .ics calendar parser, Home Assistant REST, and Alert Webhooks.
  */
 
-function parseIcsDate(raw) {
+const WINDOWS_TZ_MAP = {
+  'Eastern Standard Time': 'America/New_York',
+  'Central Standard Time': 'America/Chicago',
+  'Mountain Standard Time': 'America/Denver',
+  'Pacific Standard Time': 'America/Los_Angeles',
+  'US Mountain Standard Time': 'America/Phoenix',
+  'GMT Standard Time': 'Europe/London',
+  'W. Europe Standard Time': 'Europe/Berlin',
+  'Central European Standard Time': 'Europe/Warsaw',
+  'Tokyo Standard Time': 'Asia/Tokyo',
+  'AUS Eastern Standard Time': 'Australia/Sydney',
+  UTC: 'UTC',
+};
+
+function splitIcsLine(line) {
+  let inQuotes = false;
+  let colonIdx = -1;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (ch === ':' && !inQuotes) {
+      colonIdx = i;
+      break;
+    }
+  }
+  if (colonIdx <= 0) return null;
+  const head = line.slice(0, colonIdx);
+  const value = line.slice(colonIdx + 1);
+  const semiIdx = head.indexOf(';');
+  const name = (semiIdx >= 0 ? head.slice(0, semiIdx) : head).trim().toUpperCase();
+  const params = semiIdx >= 0 ? head.slice(semiIdx + 1) : '';
+  if (!name) return null;
+  return { name, params, value };
+}
+
+function unescapeIcsText(raw) {
+  return String(raw || '')
+    .replace(/\\n/gi, ' ')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\')
+    .trim();
+}
+
+function resolveZonedDate(y, mo, d, h, mi, s, rawTzid) {
+  const cleaned = String(rawTzid || '').trim().replace(/^"(.*)"$/, '$1');
+  const timeZone = WINDOWS_TZ_MAP[cleaned] || cleaned;
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    const wantedUtc = Date.UTC(y, mo - 1, d, h, mi, s);
+    const offsetAt = (ms) => {
+      const parts = fmt.formatToParts(new Date(ms));
+      const get = (type) => Number(parts.find((p) => p.type === type)?.value || 0);
+      const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'));
+      return asUtc - ms;
+    };
+    const firstPass = wantedUtc - offsetAt(wantedUtc);
+    const secondPass = wantedUtc - offsetAt(firstPass);
+    return new Date(secondPass);
+  } catch {
+    return new Date(y, mo - 1, d, h, mi, s);
+  }
+}
+
+function parseIcsDate(raw, params = '') {
   const clean = String(raw || '').trim();
   const m = clean.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?/);
   if (!m) return null;
   const [, y, mo, d, h = '00', mi = '00', s = '00', z] = m;
-  if (z === 'Z') {
-    return new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s)));
+  const allDay = !m[4] || /(?:^|;)VALUE=DATE(?:;|$)/i.test(params);
+  if (allDay) {
+    return { date: new Date(Number(y), Number(mo) - 1, Number(d), 0, 0, 0, 0), allDay: true };
   }
-  return new Date(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s));
+  if (z === 'Z') {
+    return { date: new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s))), allDay: false };
+  }
+  const tzMatch = String(params || '').match(/(?:^|;)TZID=([^;:]+)/i);
+  if (tzMatch) {
+    return { date: resolveZonedDate(Number(y), Number(mo), Number(d), Number(h), Number(mi), Number(s), tzMatch[1]), allDay: false };
+  }
+  return { date: new Date(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s)), allDay: false };
 }
 
 export function parseIcsCalendar(icsText, now = new Date(), maxEvents = 8) {
@@ -25,24 +106,30 @@ export function parseIcsCalendar(icsText, now = new Date(), maxEvents = 8) {
     const lines = body.split(/\r?\n/);
     let summary = 'Untitled Event';
     let location = '';
-    let start = null;
-    let end = null;
+    let startObj = null;
+    let endObj = null;
+    let cancelled = false;
     for (const line of lines) {
-      if (line.startsWith('SUMMARY:')) summary = line.slice(8).trim();
-      else if (line.startsWith('LOCATION:')) location = line.slice(9).trim();
-      else if (line.startsWith('DTSTART')) start = parseIcsDate(line.split(':').slice(1).join(':'));
-      else if (line.startsWith('DTEND')) end = parseIcsDate(line.split(':').slice(1).join(':'));
+      const prop = splitIcsLine(line);
+      if (!prop) continue;
+      if (prop.name === 'SUMMARY') summary = unescapeIcsText(prop.value) || 'Untitled Event';
+      else if (prop.name === 'LOCATION') location = unescapeIcsText(prop.value);
+      else if (prop.name === 'DTSTART') startObj = parseIcsDate(prop.value, prop.params);
+      else if (prop.name === 'DTEND') endObj = parseIcsDate(prop.value, prop.params);
+      else if (prop.name === 'STATUS' && prop.value.trim().toUpperCase() === 'CANCELLED') cancelled = true;
     }
-    if (!start) continue;
-    const endMs = end ? end.getTime() : start.getTime() + 3600000;
+    if (cancelled || !startObj) continue;
+    const startMs = startObj.date.getTime();
+    const endMs = endObj ? endObj.date.getTime() : (startMs + (startObj.allDay ? 86400000 : 3600000));
     if (endMs < nowMs) continue;
     events.push({
       summary,
       location,
-      startIso: start.toISOString(),
+      startIso: startObj.date.toISOString(),
       endIso: new Date(endMs).toISOString(),
-      startsInMinutes: Math.max(0, Math.round((start.getTime() - nowMs) / 60000)),
-      activeNow: start.getTime() <= nowMs && endMs >= nowMs,
+      startsInMinutes: Math.max(0, Math.round((startMs - nowMs) / 60000)),
+      activeNow: startMs <= nowMs && endMs >= nowMs,
+      allDay: startObj.allDay,
     });
   }
 

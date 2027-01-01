@@ -378,13 +378,109 @@ html, body {
 .hidden { display: none !important; }
 
 /* Responsive modes (Sonora 1280x720 Split-Dock, Ribbon 2560x120, Portrait 720x2560) */
+body.mode-left-dock .cockpit-header,
+body.mode-right-dock .cockpit-header {
+  padding: 0 10px;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+body.mode-left-dock .cockpit-header::-webkit-scrollbar,
+body.mode-right-dock .cockpit-header::-webkit-scrollbar { display: none; }
 body.mode-left-dock .strip-grid,
 body.mode-right-dock .strip-grid {
   grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-rows: none;
+  grid-auto-rows: minmax(195px, 1fr);
+  overflow-y: auto;
 }
-body.mode-ribbon .cockpit-main { grid-template-rows: 42px minmax(0, 1fr); }
-body.mode-ribbon .strip-grid { grid-template-columns: repeat(12, minmax(0, 1fr)); grid-template-rows: 1fr; padding: 6px 10px; }
-body.mode-portrait .strip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 220px; overflow-y: auto; }
+body.mode-left-dock .tile[data-col="2"],
+body.mode-right-dock .tile[data-col="2"] { grid-column: span 2 !important; }
+body.mode-left-dock .tile[data-col="3"],
+body.mode-left-dock .tile[data-col="4"],
+body.mode-left-dock .tile[data-col="5"],
+body.mode-right-dock .tile[data-col="3"],
+body.mode-right-dock .tile[data-col="4"],
+body.mode-right-dock .tile[data-col="5"] { grid-column: span 3 !important; }
+body.mode-left-dock .tile[data-col="6"],
+body.mode-left-dock .tile[data-col="7"],
+body.mode-left-dock .tile[data-col="8"],
+body.mode-left-dock .tile[data-col="9"],
+body.mode-left-dock .tile[data-col="10"],
+body.mode-left-dock .tile[data-col="11"],
+body.mode-left-dock .tile[data-col="12"],
+body.mode-right-dock .tile[data-col="6"],
+body.mode-right-dock .tile[data-col="7"],
+body.mode-right-dock .tile[data-col="8"],
+body.mode-right-dock .tile[data-col="9"],
+body.mode-right-dock .tile[data-col="10"],
+body.mode-right-dock .tile[data-col="11"],
+body.mode-right-dock .tile[data-col="12"] { grid-column: span 6 !important; }
+
+body.mode-ribbon .rail {
+  padding: 4px;
+  gap: 3px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+body.mode-ribbon .rail::-webkit-scrollbar { display: none; }
+body.mode-ribbon .rail .brand-mark,
+body.mode-ribbon .rail .rail-spacer { display: none; }
+body.mode-ribbon .rail-btn {
+  min-height: 26px;
+  font-size: 9px;
+  flex-direction: row;
+  gap: 4px;
+  padding: 2px 4px;
+}
+body.mode-ribbon .rail-btn span.ico { font-size: 12px; }
+body.mode-ribbon .cockpit-main { grid-template-rows: 34px minmax(0, 1fr); }
+body.mode-ribbon .cockpit-header { padding: 0 12px; gap: 8px; }
+body.mode-ribbon .strip-grid {
+  grid-template-columns: none;
+  grid-template-rows: minmax(0, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(260px, 340px);
+  padding: 4px 10px;
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+body.mode-ribbon .tile {
+  grid-column: auto !important;
+  grid-row: 1 / 2 !important;
+  padding: 6px 10px;
+}
+
+body.mode-portrait .cockpit-main { grid-template-rows: auto minmax(0, 1fr); }
+body.mode-portrait .cockpit-header {
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  gap: 6px;
+}
+body.mode-portrait .strip-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: none;
+  grid-auto-rows: minmax(210px, auto);
+  overflow-y: auto;
+}
+body.mode-portrait .tile[data-col="2"],
+body.mode-portrait .tile[data-col="3"],
+body.mode-portrait .tile[data-col="4"] {
+  grid-column: span 1 !important;
+  grid-row: span 1 !important;
+}
+body.mode-portrait .tile[data-col="5"],
+body.mode-portrait .tile[data-col="6"],
+body.mode-portrait .tile[data-col="7"],
+body.mode-portrait .tile[data-col="8"],
+body.mode-portrait .tile[data-col="9"],
+body.mode-portrait .tile[data-col="10"],
+body.mode-portrait .tile[data-col="11"],
+body.mode-portrait .tile[data-col="12"] {
+  grid-column: span 2 !important;
+  grid-row: span 1 !important;
+}
 
 /* ============ DESKTOP CONTROL CENTER ============ */
 .cc-body { overflow: auto; }
@@ -871,6 +967,7 @@ textarea:focus-visible,
 .edit-bar button { min-width: 32px; min-height: 32px; }
 .edit-bar button.edit-del { border-color: var(--crit); color: #fb7185; }
 .btn.armed, .edit-bar button.armed { background: var(--crit); border-color: var(--crit); color: #fff; }
+.cd-x.armed { background: var(--crit); color: #fff; border-radius: 5px; padding: 0 5px; font-weight: 700; }
 
 .pill.reconnecting .dot { background: var(--warn); animation: esPulse 1.1s ease-in-out infinite; }
 @keyframes esPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }

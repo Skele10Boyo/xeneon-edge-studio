@@ -61,6 +61,10 @@ function createNoiseBuffer(ctx, kind, durationSec = 3) {
   return buf;
 }
 
+function isPreview() {
+  return typeof document !== 'undefined' && document.documentElement?.classList.contains('preview');
+}
+
 export class SoundEngine {
   constructor() {
     this.ctx = null;
@@ -69,9 +73,24 @@ export class SoundEngine {
     this._customUrl = null;
     this._customName = '';
     this._customAudio = null;
+    this._suspendTimer = null;
+    this._padBusyUntil = 0;
+  }
+
+  _scheduleIdleSuspend() {
+    clearTimeout(this._suspendTimer);
+    if (this.anyActive() || !this.ctx) return;
+    const wait = Math.max(700, this._padBusyUntil - Date.now());
+    this._suspendTimer = setTimeout(() => {
+      this._suspendTimer = null;
+      if (!this.anyActive() && Date.now() >= this._padBusyUntil && this.ctx?.state === 'running') {
+        this.ctx.suspend().catch(() => {});
+      }
+    }, wait);
   }
 
   _ensureCtx() {
+    if (isPreview()) return null;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return null;
     if (!this.ctx) this.ctx = new AudioCtx();
@@ -135,14 +154,19 @@ export class SoundEngine {
   }
 
   setLayer(id, pct) {
-    if (!(id in this.levels)) return;
+    if (isPreview() || !(id in this.levels)) return;
     const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
     this.levels[id] = clamped;
-    if (clamped === 0 && !this._nodes.has(id)) return;
+    if (clamped > 0) clearTimeout(this._suspendTimer);
+    if (clamped === 0 && !this._nodes.has(id)) {
+      this._scheduleIdleSuspend();
+      return;
+    }
     const node = this._buildLayer(id);
     if (!node || !this.ctx) return;
     const scale = id === 'drone' ? 0.14 : id === 'vinyl' ? 0.25 : 0.36;
     node.gain.gain.setTargetAtTime((clamped / 100) * scale, this.ctx.currentTime, 0.08);
+    if (!this.anyActive()) this._scheduleIdleSuspend();
   }
 
   applyPreset(name) {
@@ -173,15 +197,18 @@ export class SoundEngine {
   }
 
   playCustomClip() {
-    if (!this._customAudio) return false;
+    if (isPreview() || !this._customAudio) return false;
     this._customAudio.currentTime = 0;
     this._customAudio.play().catch(() => {});
     return true;
   }
 
   playPad(id) {
+    if (isPreview()) return;
     const ctx = this._ensureCtx();
     if (!ctx) return;
+    this._padBusyUntil = Date.now() + 2200;
+    this._scheduleIdleSuspend();
     const now = ctx.currentTime;
     const tone = (freq, start, dur, type = 'sine', peak = 0.18, endFreq = null) => {
       const osc = ctx.createOscillator();

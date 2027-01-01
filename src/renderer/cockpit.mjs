@@ -29,6 +29,7 @@ const state = {
   layoutLoadedFromServer: false,
   editMode: false,
   vizMode: 'spectrum',
+  vizPeak: 0.35,
   timerSec: 25 * 60,
   timerPreset: 25 * 60,
   timerRunning: false,
@@ -57,6 +58,9 @@ function applyTheme(themeId, customTheme) {
   const btn = document.getElementById('btnThemeCycle');
   if (btn) btn.textContent = t.label;
   refreshThemeColors();
+  document.querySelectorAll('iframe[src^="/widgets/custom/"]').forEach((fr) => {
+    try { fr.contentWindow?.postMessage({ type: 'xeneon-init', theme: document.body.dataset.theme }, '*'); } catch {}
+  });
 }
 
 function applyLayoutClass(mode) {
@@ -304,7 +308,7 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
         ${tileHdr('Ambient Visualizer', `<button class="btn btn-xs" data-action="cycle-viz">${esc(state.vizMode)}</button>`)}
         <div class="tile-body">
           <canvas class="viz-canvas" data-passive-viz></canvas>
-          <div class="sub-num">Decorative animation. For a real visualizer, dock Sonora beside the dashboard.</div>
+          <div class="sub-num">Reacts to desktop audio peak. For full spectrum analysis, dock Sonora beside the dashboard.</div>
         </div>`;
 
     case 'macro-deck': {
@@ -426,8 +430,10 @@ function editBarHtml(tile, idx, total) {
 }
 
 function tileMarkup(tile, idx, total) {
+  const col = Math.min(12, Math.max(2, tile.col));
+  const row = Math.min(3, Math.max(1, tile.row));
   return `
-    <section class="tile ${state.editMode ? 'editing' : ''}" data-tile-idx="${idx}" data-widget="${esc(tile.widget)}" style="grid-column: span ${Math.min(12, Math.max(2, tile.col))}; grid-row: span ${Math.min(3, Math.max(1, tile.row))};">
+    <section class="tile ${state.editMode ? 'editing' : ''}" data-tile-idx="${idx}" data-widget="${esc(tile.widget)}" data-col="${col}" data-row="${row}" style="grid-column: span ${col}; grid-row: span ${row};">
       ${state.editMode ? editBarHtml(tile, idx, total) : ''}
       ${widgetHtml(tile.widget, tile.row, tile.col)}
     </section>`;
@@ -533,6 +539,70 @@ async function refreshArtwork() {
   } catch {}
 }
 
+function customWidgetIdFromFrame(fr) {
+  const m = fr?.getAttribute?.('src')?.match(/^\/widgets\/custom\/([^/]+)\//);
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return null; }
+}
+
+function readCustomWidgetStorage(id) {
+  try {
+    const raw = localStorage.getItem(`edgeStudio.cw.${id}`);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function sendCustomWidgetState(fr) {
+  const id = customWidgetIdFromFrame(fr);
+  if (!id || !fr.contentWindow) return;
+  try {
+    fr.contentWindow.postMessage({
+      type: 'xeneon-init',
+      theme: document.body.dataset.theme || 'obsidian-ember',
+      storage: readCustomWidgetStorage(id),
+    }, '*');
+    fr.contentWindow.postMessage({
+      type: 'xeneon-telemetry',
+      payload: state.snapshot?.telemetry,
+    }, '*');
+  } catch {}
+}
+
+window.addEventListener('message', (ev) => {
+  if (!ev.data || ev.data.source !== 'xeneon-widget') return;
+  const fr = [...document.querySelectorAll('iframe[src^="/widgets/custom/"]')].find((el) => el.contentWindow === ev.source);
+  if (!fr) return;
+  const widgetId = customWidgetIdFromFrame(fr);
+  if (!widgetId) return;
+  const { action, payload } = ev.data;
+  if (action === 'storage-set') {
+    if (!payload || typeof payload !== 'object' || typeof payload.key !== 'string' || !payload.key || payload.key.length > 64) return;
+    const cur = readCustomWidgetStorage(widgetId);
+    cur[payload.key] = payload.value;
+    try {
+      const encoded = JSON.stringify(cur);
+      if (encoded.length <= 16384) localStorage.setItem(`edgeStudio.cw.${widgetId}`, encoded);
+    } catch {}
+  } else if (action === 'toast') {
+    if (payload != null && String(payload).trim()) toast(String(payload).slice(0, 100));
+  } else if (action === 'preset') {
+    if (typeof payload === 'string' && payload.trim()) {
+      api('POST', '/api/presets/apply', { name: payload.trim(), source: 'widget' })
+        .then(() => refreshStatus())
+        .catch((e) => toast(e.message));
+    }
+  } else if (action === 'media') {
+    if (['toggle', 'next', 'prev'].includes(payload)) {
+      api('POST', '/api/media', { action: payload }).catch(() => {});
+    }
+  } else if (action === 'page') {
+    if (typeof payload === 'string') goToPage(payload);
+  }
+});
+
 function drawLiveVisuals() {
   const hist = state.history || [];
   const cpu = hist.map((h) => h.cpuLoadPct ?? 0);
@@ -556,6 +626,9 @@ const LABELS = { backlight: 'Backlight', brightness: 'Brightness', contrast: 'Co
 
 function bindTileHandlers() {
   const on = (sel, ev, fn) => document.querySelectorAll(sel).forEach((el) => { el[ev] = run(() => fn(el)); });
+  document.querySelectorAll('iframe[src^="/widgets/custom/"]').forEach((fr) => {
+    fr.onload = () => sendCustomWidgetState(fr);
+  });
 
   document.querySelectorAll('[data-hw], [data-kelvin]').forEach((inp) => {
     inp.oninput = () => { inp.nextElementSibling.textContent = inp.value; };
@@ -1080,8 +1153,9 @@ function tickSecond() {
   if (state.screensaverOn) updateScreensaverInfo(now);
   if (state.timerRunning && state.timerSec > 0) {
     state.timerSec -= 1;
-    const d = document.querySelector('[data-timer-display]');
-    if (d) d.textContent = `${String(Math.floor(state.timerSec / 60)).padStart(2, '0')}:${String(state.timerSec % 60).padStart(2, '0')}`;
+    document.querySelectorAll('[data-timer-display]').forEach((d) => {
+      d.textContent = `${String(Math.floor(state.timerSec / 60)).padStart(2, '0')}:${String(state.timerSec % 60).padStart(2, '0')}`;
+    });
     if (state.timerSec === 0) {
       state.timerRunning = false;
       toast('⏰ Focus session done');
@@ -1109,8 +1183,11 @@ function animLoop(now) {
       drawScreensaver(nowSec);
       return;
     }
+    const rawPeak = Number(state.snapshot?.telemetry?.audio?.peak ?? state.snapshot?.audio?.default?.peak);
+    const targetPeak = Number.isFinite(rawPeak) && rawPeak > 0.01 ? Math.min(1, rawPeak) : 0.32;
+    state.vizPeak += (targetPeak - state.vizPeak) * 0.18;
     document.querySelectorAll('[data-passive-viz]').forEach((c) => {
-      drawPassiveAudioViz(c, state.vizMode, nowSec, 0.35, themeColors.accent, themeColors.accent2);
+      drawPassiveAudioViz(c, state.vizMode, nowSec, state.vizPeak, themeColors.accent, themeColors.accent2);
     });
     drawExtraCanvases(now);
     drawDeskCanvases(nowSec, {

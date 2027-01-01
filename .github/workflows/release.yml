@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach Windows binaries to (e.g. v1.3.3)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Verify Windows native daemon and touch script
+        shell: powershell
+        run: |
+          $json = & .\src\native\win-xeneon-daemon.ps1 -SelfTest
+          $out = $json | ConvertFrom-Json
+          if (-not $out.ok -or -not $out.nativeLoaded) { throw "Daemon SelfTest failed: $json" }
+          $errs = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\src\native\repair-win11-touch-mapping.ps1", [ref]$null, [ref]$errs)
+          if ($errs) { throw "repair-win11-touch-mapping.ps1 parse errors: $errs" }
+      - name: Build Windows installer and portable exe
+        run: npm run dist:win
+      - name: Attach Windows binaries to GitHub Release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          if (-not $tag) { throw 'Could not determine release tag.' }
+
+          $setup = Get-ChildItem -Path 'dist' -Filter 'Edge-Studio-Setup-*.exe' -File | Select-Object -First 1
+          $portable = Get-ChildItem -Path 'dist' -Filter 'Edge-Studio-Portable-*.exe' -File | Select-Object -First 1
+          if (-not $setup) { throw 'Missing dist/Edge-Studio-Setup-*.exe' }
+          if (-not $portable) { throw 'Missing dist/Edge-Studio-Portable-*.exe' }
+          if ($setup.Length -lt 50MB) { throw "Setup exe unexpectedly small: $($setup.Length) bytes" }
+          if ($portable.Length -lt 50MB) { throw "Portable exe unexpectedly small: $($portable.Length) bytes" }
+
+          $sums = @()
+          foreach ($f in @($setup, $portable)) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$hash  $($f.Name)"
+          }
+          $sumsPath = Join-Path (Resolve-Path 'dist') 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllLines($sumsPath, $sums, [System.Text.Encoding]::ASCII)
+
+          $assets = @($setup.FullName, $portable.FullName, $sumsPath)
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload assets to $tag" }
+          } else {
+            $title = "Edge Studio $($tag.TrimStart('v'))"
+            gh release create $tag @assets --title $title --generate-notes
+            if ($LASTEXITCODE -ne 0) {
+              # Retry upload in case the release was created concurrently.
+              gh release upload $tag @assets --clobber
+              if ($LASTEXITCODE -ne 0) { throw "Failed to create or upload release $tag" }
+            }
+          }

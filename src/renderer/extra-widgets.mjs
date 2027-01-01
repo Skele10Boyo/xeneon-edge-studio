@@ -5,7 +5,7 @@
  *   bindExtraHandlers(ctx), tickExtraWidgets(ctx) once per second, drawExtraCanvases(nowSec) per frame.
  */
 import { soundEngine } from './sound-engine.mjs';
-import { esc, tileHdr, emptyState, fmtMmSs, fmtUsd, daysUntil } from './ui-common.mjs';
+import { esc, tileHdr, emptyState, fmtMmSs, fmtUsd, daysUntil, themeColors, safeHex, confirmTap } from './ui-common.mjs';
 
 export const EXTRA_SYNC_WIDGETS = new Set(['countdowns', 'market-ticker']);
 
@@ -262,6 +262,7 @@ export function bindExtraHandlers({ api, toast, getSnapshot, setDesk, renderTile
     renderTile('countdowns');
   });
   on('[data-cd-del]', async (btn) => {
+    if (!confirmTap(btn, '?')) return;
     setDesk(await api('POST', '/api/desk/countdowns', { action: 'delete', id: btn.dataset.cdDel }));
     renderTile('countdowns');
   });
@@ -346,10 +347,8 @@ export function tickExtraWidgets({ getSnapshot, toast, renderTile }) {
     const b = local.breaks[k.id];
     if (!b.on || b.due) continue;
     b.leftSec = Math.max(0, b.leftSec - 1);
-    const left = document.querySelector(`[data-bb-left="${k.id}"]`);
-    if (left) left.textContent = fmtMmSs(b.leftSec);
-    const bar = document.querySelector(`[data-bb-bar="${k.id}"]`);
-    if (bar) bar.style.width = `${(b.leftSec / (b.everyMin * 60)) * 100}%`;
+    document.querySelectorAll(`[data-bb-left="${k.id}"]`).forEach((left) => { left.textContent = fmtMmSs(b.leftSec); });
+    document.querySelectorAll(`[data-bb-bar="${k.id}"]`).forEach((bar) => { bar.style.width = `${(b.leftSec / (b.everyMin * 60)) * 100}%`; });
     if (b.leftSec === 0) { b.due = true; newlyDue = k; }
   }
   if (newlyDue) {
@@ -416,8 +415,8 @@ function drawBreath(canvas, now) {
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  const rawAccent = getComputedStyle(document.body).getPropertyValue('--accent').trim();
-  const accent = /^#[0-9a-f]{6}$/i.test(rawAccent) ? rawAccent : '#f59e0b';
+  const accent = safeHex(themeColors.accent, '#f59e0b');
+  const tile = canvas.closest('.tile') || document;
   const pat = BREATH_PATTERNS[local.breathPattern];
   const total = pat.phases.reduce((a, [, s]) => a + s, 0);
   let level = 0.35;
@@ -428,9 +427,10 @@ function drawBreath(canvas, now) {
     const cycles = Math.floor(elapsed / total);
     if (cycles !== local.breathCycles) {
       local.breathCycles = cycles;
-      const el = document.querySelector('[data-breath-cycles]');
-      if (el) el.textContent = `${cycles} cycle${cycles === 1 ? '' : 's'}`;
     }
+    const cycEl = tile.querySelector('[data-breath-cycles]');
+    const cycTxt = local.breathCycles ? `${local.breathCycles} cycle${local.breathCycles === 1 ? '' : 's'}` : pat.label;
+    if (cycEl && cycEl.textContent !== cycTxt) cycEl.textContent = cycTxt;
     let t = elapsed % total;
     let prevLevel = 0;
     for (const [label, secs] of pat.phases) {
@@ -447,7 +447,7 @@ function drawBreath(canvas, now) {
       prevLevel = target;
     }
   }
-  const el = document.querySelector('[data-breath-phase]');
+  const el = tile.querySelector('[data-breath-phase]');
   const txt = local.breathRunning ? `${phaseLabel} · ${phaseLeft}` : 'Ready';
   if (el && el.textContent !== txt) el.textContent = txt;
 
@@ -470,6 +470,5 @@ function drawBreath(canvas, now) {
 }
 
 export function drawExtraCanvases(now) {
-  const bc = document.querySelector('[data-breath-canvas]');
-  if (bc) drawBreath(bc, now);
+  document.querySelectorAll('[data-breath-canvas]').forEach((bc) => drawBreath(bc, now));
 }

@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.3.3
+
+Interactive beta-testing pass, responsive layout & widget polish, real-world calendar and custom-widget SDK fixes, and automated Windows release builds.
+
+**Automated Windows releases**
+- Added `.github/workflows/release.yml` so every version tag builds `Edge-Studio-Setup-x.y.z.exe` (per-user NSIS installer) and `Edge-Studio-Portable-x.y.z.exe` on `windows-latest`, runs the test suite and native daemon self-test, generates `SHA256SUMS.txt`, and attaches all three assets directly to the GitHub Release.
+
+**Calendar, counters & dashboard polish**
+- Fixed RFC-5545 `.ics` parsing for parameterized `SUMMARY`/`LOCATION` lines (e.g., Outlook/Apple `LANGUAGE=en-US`), text unescaping (`\n`, `\,`, `\;`, `\\`), `VALUE=DATE` all-day events (now kept visible all day and formatted as `Today · All day` / `<date> · All day`), `TZID` timezone resolution (IANA + common Windows TZIDs), and `STATUS:CANCELLED` filtering.
+- Rebuilt responsive layouts for `left-dock`/`right-dock` (`1280×720`), `ribbon` (`2560×120`), and `portrait` (`720×2560`) using per-tile `data-col`/`data-row` spans to eliminate horizontal overflow and vertical clipping.
+- Enabled sandboxed two-way Custom Widget SDK communication while preserving `sandbox="allow-scripts"` isolation: live `xeneon-init` theme/storage hydration on load and theme changes, parent-proxied `setStorage` persistence, and allowlisted `postAction` commands (`toast`, `preset`, `media`, `page`).
+- Drove the Ambient Visualizer from smoothed live desktop audio peak telemetry instead of a fixed value.
+- Eliminated remaining per-frame `getComputedStyle` calls in radial gauges, analog clock, Brick Breaker, and breathing animation; switched clock, stopwatch, timer, Pomodoro, Break Buddy, and focus timer updates to `querySelectorAll` and tile-scoped queries so duplicate tiles stay in sync.
+- Added two-tap confirmation (`confirmTap`) on event delete, task delete, `Clear done`, snippet delete, countdown delete, and counter reset/delete; added counter deletion in the UI with automatic cleanup of orphaned `counters/<slug>.txt` OBS files; sanitized soundpad/counter colors with `safeHex`.
+- Made `SoundEngine` skip audio playback in Control Center's live preview iframe and auto-suspend its `AudioContext` when all focus layers and soundpad clips go idle.
+
+**Beta testing**
+- Added `npm run verify:beta` (`tests/beta-e2e.mjs`), a headless Chrome CDP interactive test suite covering all 5 layout geometries, all 7 themes, calculator math, task/counter/countdown lifecycles, Break Buddy breathing, gallery duplicate widgets & edit mode, sandboxed Custom Widget SDK bridge, and all 8 Control Center tabs.
+- Added `tests/v133-polish.test.mjs` covering ICS parsing edge cases, counter file cleanup, and the Windows release workflow.
+
 ## 1.3.2
 
 Thorough review pass across server security, Windows native hardware/touch handling, Electron packaging, dashboard UI/accessibility, CLI, and docs.

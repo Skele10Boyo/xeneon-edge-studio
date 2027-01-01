@@ -20,7 +20,12 @@ const SHIM_SCRIPT = `
     onTelemetry(cb){ listeners.add(cb); return () => listeners.delete(cb); },
     postAction(action, payload){ window.parent.postMessage({ source:'xeneon-widget', action, payload }, '*'); },
     getStorage(k, fb){ try { const v = localStorage.getItem('xw:' + k); return v ? JSON.parse(v) : (storage[k] ?? fb); } catch { return storage[k] ?? fb; } },
-    setStorage(k, v){ storage[k] = v; try { localStorage.setItem('xw:' + k, JSON.stringify(v)); } catch {} }
+    setStorage(k, v){
+      const key = String(k);
+      storage[key] = v;
+      try { localStorage.setItem('xw:' + key, JSON.stringify(v)); } catch {}
+      try { window.parent.postMessage({ source:'xeneon-widget', action:'storage-set', payload:{ key, value: v } }, '*'); } catch {}
+    }
   };
   // Compatibility shim for .icuewidget manifests
   window.icue = {
@@ -32,7 +37,17 @@ const SHIM_SCRIPT = `
     }
   };
   window.addEventListener('message', (e) => {
-    if (e.data && e.data.type === 'xeneon-telemetry') {
+    if (!e.data) return;
+    if (e.data.type === 'xeneon-init') {
+      if (e.data.storage && typeof e.data.storage === 'object') {
+        for (const [k, v] of Object.entries(e.data.storage)) {
+          if (!(k in storage)) storage[k] = v;
+        }
+      }
+      if (e.data.theme) document.documentElement.dataset.theme = e.data.theme;
+      return;
+    }
+    if (e.data.type === 'xeneon-telemetry') {
       listeners.forEach((fn) => { try { fn(e.data.payload); } catch {} });
     }
   });

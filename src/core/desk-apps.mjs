@@ -513,7 +513,19 @@ export class DeskAppsManager {
       this.state.counters = this.state.counters.slice(0, 12);
       this._writeCounterFile(c);
     } else if (action === 'delete') {
+      const target = this.state.counters.find((x) => x.id === body.id);
       this.state.counters = this.state.counters.filter((x) => x.id !== body.id);
+      if (target && this.countersDir) {
+        const slug = slugify(target.slug || target.label || target.id);
+        const stillUsed = this.state.counters.some((c) => slugify(c.slug || c.label || c.id) === slug);
+        if (!stillUsed) {
+          try {
+            fs.rmSync(path.join(this.countersDir, `${slug}.txt`), { force: true });
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
     } else {
       throw new InputError(`Unknown counter action "${action}"`);
     }
