@@ -20,3 +20,13 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - name: Verify Windows native daemon and touch script
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $json = & .\src\native\win-xeneon-daemon.ps1 -SelfTest
+          $out = $json | ConvertFrom-Json
+          if (-not $out.ok -or -not $out.nativeLoaded) { throw "Daemon SelfTest failed: $json" }
+          $errs = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\src\native\repair-win11-touch-mapping.ps1", [ref]$null, [ref]$errs)
+          if ($errs) { throw "repair-win11-touch-mapping.ps1 parse errors: $errs" }

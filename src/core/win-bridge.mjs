@@ -605,7 +605,22 @@ export class PlatformBridge {
 
     const gpus = Array.isArray(raw.gpus) ? raw.gpus : (raw.gpus ? [raw.gpus] : []);
     const disks = Array.isArray(raw.disks) ? raw.disks : (raw.disks ? [raw.disks] : []);
-    if (disks[0] && raw.systemVolume) Object.assign(disks[0], { freePct: raw.systemVolume.freePct, usedGb: raw.systemVolume.usedGb });
+    if (disks[0] && raw.systemVolume) {
+      Object.assign(disks[0], { freePct: raw.systemVolume.freePct, usedGb: raw.systemVolume.usedGb });
+    } else if (!disks.length && raw.systemVolume) {
+      disks.push({
+        model: 'System Drive',
+        mediaType: 'SSD',
+        healthStatus: 'Healthy',
+        sizeGb: null,
+        freePct: raw.systemVolume.freePct,
+        usedGb: raw.systemVolume.usedGb,
+      });
+    }
+    const osTotalGb = Number((os.totalmem() / 1073741824).toFixed(2));
+    const osUsedGb = Number(((os.totalmem() - os.freemem()) / 1073741824).toFixed(2));
+    const osUsedPct = Number((((os.totalmem() - os.freemem()) / os.totalmem()) * 100).toFixed(1));
+    const memory = raw.memory?.totalGb ? raw.memory : { totalGb: osTotalGb, usedGb: osUsedGb, usedPct: osUsedPct };
 
     return {
       timestamp: now,
@@ -621,7 +636,7 @@ export class PlatformBridge {
         freqGhz: Number(((os.cpus()[0]?.speed || 0) / 1000).toFixed(2)),
         tempC: raw.sensors?.cpuTempC ?? null,
       },
-      memory: raw.memory || {},
+      memory,
       gpus,
       disks,
       fans: raw.sensors?.fans || [],

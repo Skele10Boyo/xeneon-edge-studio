@@ -5,6 +5,7 @@
 *.bat -text
 *.cmd -text
 *.ps1 -text
+*.nsh -text
 
 *.png binary
 *.jpg binary
