@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Edge Studio — Persistent Windows 11 Native Hardware, Touch & Telemetry Daemon.
+  Edge Studio - Persistent Windows 11 Native Hardware, Touch & Telemetry Daemon.
   Compiles an in-memory C# Win32/COM bridge ONCE at startup (zero node-gyp, zero .exe install)
   and serves newline-delimited JSON-RPC over stdin/stdout (<3 ms dispatch latency).
 

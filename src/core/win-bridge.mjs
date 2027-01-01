@@ -2,11 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { VirtualXeneonDevice } from './virtual-xeneon-device.mjs';
+import { nativeScriptPath } from './app-paths.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const WIN_DAEMON_PATH = path.resolve(__dirname, '..', 'native', 'win-xeneon-daemon.ps1');
+const WIN_DAEMON_PATH = nativeScriptPath('win-xeneon-daemon.ps1');
 
 function execCmd(cmd, args, timeout = 2500) {
   return new Promise((resolve) => {

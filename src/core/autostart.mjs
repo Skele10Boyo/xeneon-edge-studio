@@ -16,8 +16,10 @@ export function defaultStartupDir() {
   return path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
 }
 
-export function defaultLauncher() {
-  // Packaged Electron build → the .exe itself; source checkout → the launcher batch file.
+export function defaultLauncher(env = process.env) {
+  // Portable build → the portable .exe the user double-clicked (execPath is a temp extraction).
+  if (env.PORTABLE_EXECUTABLE_FILE) return env.PORTABLE_EXECUTABLE_FILE;
+  // Installed Electron build → the .exe itself; source checkout → the launcher batch file.
   if (process.versions.electron && !process.defaultApp) return process.execPath;
   return path.join(REPO_ROOT, 'Launch-Edge-Studio.bat');
 }

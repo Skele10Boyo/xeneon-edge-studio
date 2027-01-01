@@ -17,6 +17,7 @@ import { AutostartManager } from '../core/autostart.mjs';
 import { DeskAppsManager } from '../core/desk-apps.mjs';
 import { InputError } from '../core/errors.mjs';
 import { PhotoLibrary, MAX_PHOTO_BYTES } from '../core/photo-library.mjs';
+import { nativeScriptPath } from '../core/app-paths.mjs';
 import {
   fetchOpenMeteoWeather,
   geocodeCity,
@@ -144,7 +145,7 @@ export function sanitizeAutoCycle(raw) {
 export async function createXeneonServer(opts = {}) {
   const host = opts.host || '127.0.0.1';
   const port = opts.port ?? Number(process.env.XENEON_PORT || APP_DEFAULTS.port);
-  const dataDir = opts.dataDir || path.resolve(process.cwd(), '.xeneon-data');
+  const dataDir = path.resolve(opts.dataDir || process.env.XENEON_DATA_DIR || path.join(process.cwd(), '.xeneon-data'));
   const pollIntervalMs = opts.pollIntervalMs ?? 1500;
   const enableBackgroundJobs = opts.backgroundJobs !== false;
 
@@ -355,7 +356,13 @@ export async function createXeneonServer(opts = {}) {
     const audio = await bridge.getAudioState();
     const touch = await bridge.getTouchDiagnostics();
     return {
-      app: { name: 'Edge Studio', version: PKG.version, nativeHost: bridge.nativeHost, platform: process.platform },
+      app: {
+        name: 'Edge Studio',
+        version: PKG.version,
+        nativeHost: bridge.nativeHost,
+        platform: process.platform,
+        paths: { dataDir, touchRepairScript: nativeScriptPath('repair-win11-touch-mapping.ps1') },
+      },
       hardware,
       telemetry: latestTelemetry,
       health: health.getSummary(),
@@ -992,7 +999,33 @@ export async function createXeneonServer(opts = {}) {
     if (integ().obsEnabled) obs.configure({ enabled: true });
   }
 
-  await new Promise((resolve) => httpServer.listen(port, host, resolve));
+  const stopAll = async () => {
+    clearInterval(pollTimer);
+    for (const t of timers) clearInterval(t);
+    scheduler.stop();
+    obs.disconnect();
+    ws.closeAll();
+    await bridge.shutdown();
+  };
+
+  try {
+    await new Promise((resolve, reject) => {
+      const onError = (err) => { httpServer.off('listening', onListening); reject(err); };
+      const onListening = () => { httpServer.off('error', onError); resolve(); };
+      httpServer.once('error', onError);
+      httpServer.once('listening', onListening);
+      httpServer.listen(port, host);
+    });
+  } catch (err) {
+    await stopAll().catch(() => {});
+    if (err?.code === 'EADDRINUSE') {
+      const busy = new Error(`Port ${port} is already in use. Edge Studio may already be running (check the tray), or set XENEON_PORT to use another port.`);
+      busy.code = 'EADDRINUSE';
+      busy.port = port;
+      throw busy;
+    }
+    throw err;
+  }
   const actualPort = httpServer.address().port;
 
   return {
@@ -1001,14 +1034,10 @@ export async function createXeneonServer(opts = {}) {
     url: `http://${host}:${actualPort}`,
     httpServer,
     ws,
+    dataDir,
     services: { bridge, hw, sonora, presets, health, obs, macros, customWidgets, netProbe, scheduler, autostart, deskApps, photos },
     async close() {
-      clearInterval(pollTimer);
-      for (const t of timers) clearInterval(t);
-      scheduler.stop();
-      obs.disconnect();
-      ws.closeAll();
-      await bridge.shutdown();
+      await stopAll();
       await new Promise((resolve) => httpServer.close(resolve));
     },
   };

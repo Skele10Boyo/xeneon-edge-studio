@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.3.1
+
+**Windows build fix**
+- `Build-Windows-Portable.bat` no longer fails with *"Cannot create symbolic link : A required privilege is not held by the client"*. electron-builder's `winCodeSign` download, which needs admin rights or Developer Mode to extract, is skipped entirely (`signAndEditExecutable: false`). The exe uses the default Electron icon.
+- Builds both a per-user installer (`Edge-Studio-Setup-x.y.z.exe`, no admin, choose folder, desktop/start-menu shortcuts) and a portable exe.
+- Updated to Electron 45 (Electron 35 is end-of-life) and electron-builder 26. Versions are pinned and a `package-lock.json` is included. Requires Node.js 22.12+.
+- The `.bat`/`.cmd`/`.ps1` files are plain ASCII with Windows line endings (`.gitattributes` keeps them that way), so the window titles and messages no longer show garbled characters. Each step checks for errors and tells you what went wrong.
+- `Launch-Edge-Studio.bat` downloads the Electron runtime on first run if needed and falls back to the browser version otherwise.
+
+**Packaged-app fixes**
+- The Windows helper scripts (telemetry daemon, touch repair) are now unpacked from the app archive, so hardware control works in the installed and portable app.
+- Your data is stored in `%APPDATA%\Edge Studio\data` for the installed and portable app, instead of the folder the app was started from. It can be overridden with `XENEON_DATA_DIR`. Control Center shows the real folder paths.
+- Only one copy runs at a time. Launching again opens Control Center.
+- If the port is busy, the app shows a clear message instead of crashing.
+- Edge detection works with Windows display scaling and no longer mistakes a 5120×1440 monitor for the Edge. If no Edge is connected, the dashboard opens as a normal movable window instead of covering your main monitor.
+- "Start with Windows" points at the real portable exe instead of a temporary folder.
+- Tray: clicking opens Control Center, and a new *Show / hide dashboard* item was added. Closing the dashboard hides it to the tray. Quitting shuts down cleanly.
+
+**Tests**
+- New packaging tests cover archive paths, portable autostart, busy-port handling, data folder and status paths, build config, and the ASCII/CRLF script check.
+
 ## 1.3.0
 
 **New**

@@ -12,6 +12,13 @@ const state = {
   galleryCategory: 'All',
 };
 
+/** A sub-folder of the app's data folder, in the server's path style (\ on Windows). */
+function dataSubPath(sub) {
+  const dir = state.snapshot?.app?.paths?.dataDir || '.xeneon-data';
+  const sep = dir.includes('\\') ? '\\' : '/';
+  return `${dir.replace(/[\\/]+$/, '')}${sep}${sub}`;
+}
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
@@ -167,7 +174,7 @@ function tabTouch(host) {
       <div class="kv-row"><span>Don't steal focus from my game/app when I tap the Edge</span><button class="btn ${t.noActivate ? 'active' : ''}" id="togNoAct">${t.noActivate ? 'On' : 'Off'}</button></div>
       <div class="kv-row"><span>Put my mouse cursor back after a tap</span><button class="btn ${t.cursorGuard ? 'active' : ''}" id="togCursor">${t.cursorGuard ? 'On' : 'Off'}</button></div>
       <div class="kv-row"><span>Touch mapped to the Edge</span><span class="badge-chip ${dig.edgeMapped ? '' : 'warn'}">${dig.edgeMapped ? 'Yes' : 'Needs repair'}</span></div>
-      ${dig.edgeMapped ? '' : '<div class="sub-num">If taps land on your main monitor, right-click <code>src\\native\\repair-win11-touch-mapping.ps1</code> → Run with PowerShell (as admin). It backs up the registry first.</div>'}
+      ${dig.edgeMapped ? '' : `<div class="sub-num">If taps land on your main monitor, right-click <code>${esc(s.app?.paths?.touchRepairScript || 'repair-win11-touch-mapping.ps1')}</code> → Run with PowerShell (as admin). It backs up the registry first.</div>`}
     </div>
     <div class="cc-card">
       <h3>Sonora</h3>
@@ -641,7 +648,7 @@ function tabSettings(host) {
         <label class="af"><span>Password</span><input id="obsPass" type="password" autocomplete="off" placeholder="${i.obsPasswordSet ? 'Saved — leave blank to keep' : 'from OBS'}"></label>
       </div>
       <div class="sub-num">In OBS: Tools → WebSocket Server Settings → Enable, then copy the password. ${status.obs?.error ? `⚠ ${esc(status.obs.error)}` : ''}</div>
-      <div class="sub-num">Tip: Counters write plain-text files into <code>.xeneon-data/counters/</code> so OBS Text (GDI+) sources update live.</div>
+      <div class="sub-num">Tip: Counters write plain-text files into <code>${esc(dataSubPath('counters'))}</code> so OBS Text (GDI+) sources update live.</div>
     </div>
 
     <div class="cc-card">

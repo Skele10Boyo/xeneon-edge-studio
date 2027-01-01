@@ -1,0 +1,11 @@
+* text=auto
+
+# Windows scripts must keep CRLF line endings (cmd.exe misparses LF-only batch files).
+# Stored byte-for-byte (-text) so git checkouts AND GitHub "Download ZIP" both get CRLF.
+*.bat -text
+*.cmd -text
+*.ps1 -text
+
+*.png binary
+*.jpg binary
+*.ico binary
