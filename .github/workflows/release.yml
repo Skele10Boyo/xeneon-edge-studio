@@ -64,16 +64,23 @@ jobs:
           [System.IO.File]::WriteAllLines($sumsPath, $sums, [System.Text.Encoding]::ASCII)
 
           $assets = @($setup.FullName, $portable.FullName, $sumsPath)
+          $ErrorActionPreference = 'Continue'
           gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          if ($releaseExists) {
             gh release upload $tag @assets --clobber
-            if ($LASTEXITCODE -ne 0) { throw "Failed to upload assets to $tag" }
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if ($code -ne 0) { throw "Failed to upload assets to $tag" }
           } else {
             $title = "Edge Studio $($tag.TrimStart('v'))"
             gh release create $tag @assets --title $title --generate-notes
-            if ($LASTEXITCODE -ne 0) {
+            $code = $LASTEXITCODE
+            if ($code -ne 0) {
               # Retry upload in case the release was created concurrently.
               gh release upload $tag @assets --clobber
-              if ($LASTEXITCODE -ne 0) { throw "Failed to create or upload release $tag" }
+              $code = $LASTEXITCODE
             }
+            $ErrorActionPreference = 'Stop'
+            if ($code -ne 0) { throw "Failed to create or upload release $tag" }
           }
