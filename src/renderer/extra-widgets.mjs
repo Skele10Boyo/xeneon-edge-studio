@@ -394,13 +394,20 @@ function drawPriceSpark(canvas, values, up) {
   ctx.globalAlpha = 1;
 }
 
-/** Draws price sparklines once after each render (they don't animate). */
+/** Draws price sparklines and idle breathing circle once after each render (they don't animate). */
 export function drawExtraStatic(getSnapshot) {
   const items = getSnapshot()?.desk?.markets?.items || [];
   document.querySelectorAll('[data-mk-spark]').forEach((cv) => {
     const c = items.find((x) => x.id === cv.dataset.mkSpark);
     if (c) drawPriceSpark(cv, c.spark, cv.dataset.up === '1');
   });
+  if (!local.breathRunning && document.querySelector('[data-breath-canvas]')) {
+    drawExtraCanvases(performance.now());
+  }
+}
+
+export function extraNeedsAnim() {
+  return Boolean(local.breathRunning && document.querySelector('[data-breath-canvas]'));
 }
 
 function drawBreath(canvas, now) {

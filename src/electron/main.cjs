@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, globalShortcut, screen, ipcMain, nativeImage, dialog, shell, session } = require('electron');
+const { app, BrowserWindow, Tray, Menu, globalShortcut, screen, ipcMain, nativeImage, dialog, shell, session, powerMonitor } = require('electron');
 const path = require('node:path');
 
 let server = null;
@@ -68,25 +68,60 @@ function resolveDataDir() {
 }
 
 function createAppIcon() {
-  const size = 32;
+  const size = 64;
   const buf = Buffer.alloc(size * size * 4);
+  const half = (size - 1) / 2;
+  const cornerR = 14;
+  const outerBox = half - 2;
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const roundedRectSdf = (x, y, cx, cy, rx, ry, r) => {
+    const qx = Math.abs(x - cx) - (rx - r);
+    const qy = Math.abs(y - cy) - (ry - r);
+    return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+  };
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
       const i = (y * size + x) * 4;
-      const border = x < 3 || y < 3 || x >= size - 3 || y >= size - 3;
-      const innerAccent = (x >= 7 && x < 25 && y >= 13 && y < 19);
-      if (border) {
-        // Gradient amber (#f59e0b) -> cyan (#38bdf8) in BGRA
-        const t = x / (size - 1);
-        buf[i] = Math.round(0x0b * (1 - t) + 0xf8 * t);     // B
-        buf[i + 1] = Math.round(0x9e * (1 - t) + 0xbd * t); // G
-        buf[i + 2] = Math.round(0xf5 * (1 - t) + 0x38 * t); // R
-        buf[i + 3] = 255;                                    // A
-      } else if (innerAccent) {
-        buf[i] = 0x0b; buf[i + 1] = 0x9e; buf[i + 2] = 0xf5; buf[i + 3] = 255;
-      } else {
-        buf[i] = 0x12; buf[i + 1] = 0x0c; buf[i + 2] = 0x09; buf[i + 3] = 255;
+      const dOuter = roundedRectSdf(x, y, half, half, outerBox, outerBox, cornerR);
+      const alpha = clamp01(0.5 - dOuter);
+      if (alpha <= 0) continue;
+
+      const t = x / (size - 1);
+      // Gradient amber (#f59e0b) -> cyan (#38bdf8)
+      const gradR = 0xf5 * (1 - t) + 0x38 * t;
+      const gradG = 0x9e * (1 - t) + 0xbd * t;
+      const gradB = 0x0b * (1 - t) + 0xf8 * t;
+
+      const dRing = Math.abs(dOuter + 2.6) - 2.4;
+      const ringCov = clamp01(0.5 - dRing);
+      const dBar = roundedRectSdf(x, y, half, half, 17, 5, 4);
+      const barCov = clamp01(0.5 - dBar);
+      const dDot = roundedRectSdf(x, y, half, half - 13, 9, 2.2, 2);
+      const dotCov = clamp01(0.5 - dDot);
+
+      // Deep slate background (#090c14)
+      let r = 0x09;
+      let g = 0x0c;
+      let b = 0x14;
+      if (ringCov > 0) {
+        r = r * (1 - ringCov) + gradR * ringCov;
+        g = g * (1 - ringCov) + gradG * ringCov;
+        b = b * (1 - ringCov) + gradB * ringCov;
       }
+      if (barCov > 0) {
+        r = r * (1 - barCov) + gradR * barCov;
+        g = g * (1 - barCov) + gradG * barCov;
+        b = b * (1 - barCov) + gradB * barCov;
+      }
+      if (dotCov > 0) {
+        r = r * (1 - dotCov) + 0xf5 * dotCov;
+        g = g * (1 - dotCov) + 0x9e * dotCov;
+        b = b * (1 - dotCov) + 0x0b * dotCov;
+      }
+      buf[i] = Math.round(b);
+      buf[i + 1] = Math.round(g);
+      buf[i + 2] = Math.round(r);
+      buf[i + 3] = Math.round(alpha * 255);
     }
   }
   return nativeImage.createFromBitmap(buf, { width: size, height: size });
@@ -351,18 +386,95 @@ async function startApp() {
   } catch {
     tray = null;
   }
-  if (tray) {
-    tray.setToolTip('Edge Studio');
-    tray.on('click', () => openControlCenter());
+  const trayState = { circadianOn: false, pollMode: 'balanced' };
+  const refreshTrayState = async () => {
+    if (!server || !tray) return;
+    try {
+      const res = await fetch(`${server.url}/api/ui-state`);
+      const json = await res.json();
+      if (json?.ok && json.data) {
+        trayState.circadianOn = Boolean(json.data.circadian?.enabled);
+        trayState.pollMode = json.data.performance?.pollMode || 'balanced';
+      }
+    } catch {}
+    rebuildTrayMenu();
+  };
+  const postLocal = async (apiPath, body) => {
+    if (!server) return;
+    await fetch(`${server.url}${apiPath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  };
+  const rebuildTrayMenu = () => {
+    if (!tray || !server) return;
+    const presetList = server.services.presets.listPresets();
+    const activePreset = server.services.presets.activePresetName;
+    const perfOptions = [
+      ['fast', 'Fast (1.0 s)'],
+      ['balanced', 'Balanced (1.5 s)'],
+      ['lean', 'Lean (3.0 s)'],
+      ['eco', 'Eco (5.0 s)'],
+    ];
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Open Control Center', click: () => openControlCenter() },
       { label: 'Show / hide dashboard', click: () => toggleCockpit() },
+      { type: 'separator' },
+      {
+        label: 'Presets',
+        submenu: presetList.map((p) => ({
+          label: p.label || p.name,
+          type: 'radio',
+          checked: p.name === activePreset,
+          click: safely(async () => {
+            await postLocal('/api/presets/apply', { name: p.name, source: 'tray' });
+            rebuildTrayMenu();
+          }),
+        })),
+      },
+      {
+        label: 'Circadian Sync',
+        type: 'checkbox',
+        checked: trayState.circadianOn,
+        click: safely(async (item) => {
+          trayState.circadianOn = Boolean(item.checked);
+          await postLocal('/api/circadian', { enabled: trayState.circadianOn, applyNow: trayState.circadianOn });
+          rebuildTrayMenu();
+        }),
+      },
+      {
+        label: 'Performance Profile',
+        submenu: perfOptions.map(([id, label]) => ({
+          label,
+          type: 'radio',
+          checked: trayState.pollMode === id,
+          click: safely(async () => {
+            trayState.pollMode = id;
+            await postLocal('/api/ui-state', { performance: { pollMode: id } });
+            rebuildTrayMenu();
+          }),
+        })),
+      },
+      { type: 'separator' },
       { label: 'Dashboard left, Sonora right', click: safely(async () => applyGeometryToWindow((await server.services.sonora.snapSonoraBesideCockpit('left-dock')).layout)) },
       { label: 'Dashboard full width', click: safely(async () => applyGeometryToWindow(server.services.sonora.setLayoutMode('full'))) },
       { type: 'separator' },
       { label: 'Turn Edge screen back on', click: safely(() => server.services.hw.unblank()) },
+      { label: 'Open data folder', click: () => shell.openPath(server.dataDir) },
       { label: 'Quit Edge Studio', click: () => app.quit() },
     ]));
+  };
+
+  if (tray) {
+    tray.setToolTip('Edge Studio');
+    tray.on('click', () => openControlCenter());
+    tray.on('right-click', () => {
+      rebuildTrayMenu();
+      refreshTrayState().catch(() => {});
+    });
+    rebuildTrayMenu();
+    refreshTrayState().catch(() => {});
   }
 
   await createCockpitWindow();
@@ -374,6 +486,17 @@ async function startApp() {
   screen.on('display-added', scheduleDisplayRelayout);
   screen.on('display-removed', scheduleDisplayRelayout);
   screen.on('display-metrics-changed', scheduleDisplayRelayout);
+
+  const onPowerPause = () => { server?.setSystemSuspended?.(true); };
+  const onPowerWake = () => {
+    server?.setSystemSuspended?.(false);
+    server?.services?.hw?._invalidateReadableCache?.();
+    scheduleDisplayRelayout();
+  };
+  powerMonitor.on('suspend', onPowerPause);
+  powerMonitor.on('lock-screen', onPowerPause);
+  powerMonitor.on('resume', onPowerWake);
+  powerMonitor.on('unlock-screen', onPowerWake);
 
   // Global hotkeys use Ctrl+Alt+Shift to avoid AltGr collisions on European keyboards
   // and never touch Sonora's Ctrl+Shift+G.

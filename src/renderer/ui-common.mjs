@@ -147,3 +147,46 @@ export function daysUntil(isoDay, now = new Date()) {
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   return Math.round((target - today) / 86400000);
 }
+
+/**
+ * Throttles an async callback so at most one call is in flight and calls are spaced
+ * at least `waitMs` apart, coalescing intermediate calls to the latest arguments.
+ */
+export function throttleAsync(fn, waitMs = 120) {
+  let inFlight = false;
+  let lastRunAt = 0;
+  let timer = null;
+  let pendingArgs = null;
+
+  const flush = () => {
+    timer = null;
+    if (inFlight || pendingArgs === null) return;
+    const elapsed = Date.now() - lastRunAt;
+    if (elapsed < waitMs) {
+      timer = setTimeout(flush, waitMs - elapsed);
+      return;
+    }
+    const args = pendingArgs;
+    pendingArgs = null;
+    inFlight = true;
+    lastRunAt = Date.now();
+    Promise.resolve()
+      .then(() => fn(...args))
+      .catch(() => {})
+      .finally(() => {
+        inFlight = false;
+        if (pendingArgs !== null) {
+          const wait = Math.max(0, waitMs - (Date.now() - lastRunAt));
+          timer = setTimeout(flush, wait);
+        }
+      });
+  };
+
+  return (...args) => {
+    pendingArgs = args;
+    if (inFlight || timer) return;
+    const elapsed = Date.now() - lastRunAt;
+    if (elapsed >= waitMs) flush();
+    else timer = setTimeout(flush, waitMs - elapsed);
+  };
+}

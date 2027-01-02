@@ -3,9 +3,8 @@ import { themeColors } from './ui-common.mjs';
 export function drawSparkline(canvas, values, { color = '#f59e0b', max = 100, secondary = null, color2 = '#38bdf8' } = {}) {
   if (!canvas) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(120, Math.floor(rect.width || 240));
-  const h = Math.max(40, Math.floor(rect.height || 64));
+  const w = Math.max(120, Math.floor(canvas.clientWidth || 240));
+  const h = Math.max(40, Math.floor(canvas.clientHeight || 64));
   if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
     canvas.width = w * dpr;
     canvas.height = h * dpr;
@@ -101,9 +100,8 @@ export function drawRadialGauge(canvas, score, color = '#10b981') {
 export function drawPassiveAudioViz(canvas, mode = 'spectrum', t = 0, peak = 0.35, accent = '#f59e0b', accent2 = '#38bdf8') {
   if (!canvas) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(160, Math.floor(rect.width || 300));
-  const h = Math.max(70, Math.floor(rect.height || 100));
+  const w = Math.max(160, Math.floor(canvas.clientWidth || 300));
+  const h = Math.max(70, Math.floor(canvas.clientHeight || 100));
   if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
     canvas.width = w * dpr;
     canvas.height = h * dpr;
@@ -154,15 +152,15 @@ export function drawPassiveAudioViz(canvas, mode = 'spectrum', t = 0, peak = 0.3
   const bars = 28;
   const gap = 3;
   const bw = (w - gap * (bars - 1)) / bars;
+  const grad = ctx.createLinearGradient(0, h, 0, 0);
+  grad.addColorStop(0, accent2);
+  grad.addColorStop(1, accent);
+  ctx.fillStyle = grad;
   for (let i = 0; i < bars; i += 1) {
     const norm = i / bars;
     const energy = (Math.sin(t * 3.8 + i * 0.55) * 0.5 + 0.5) * 0.72 + (Math.cos(t * 6.1 - i * 0.9) * 0.5 + 0.5) * 0.28;
     const tilt = 1 - norm * 0.45;
     const bh = Math.max(4, energy * tilt * Math.max(0.35, peak * 1.8) * (h - 10));
-    const grad = ctx.createLinearGradient(0, h, 0, h - bh);
-    grad.addColorStop(0, accent2);
-    grad.addColorStop(1, accent);
-    ctx.fillStyle = grad;
     ctx.fillRect(i * (bw + gap), h - bh - 3, bw, bh);
   }
 }

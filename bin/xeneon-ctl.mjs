@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { APP_DEFAULTS } from '../src/core/sonora-coexistence.mjs';
 import { READABLE_SETTINGS, MENU_ONLY_MAP } from '../src/core/protocol-spec.mjs';
@@ -120,6 +121,9 @@ async function runMain() {
   geometry <full|left-dock|right-dock|ribbon|portrait>  Dashboard layout
   sonora status | dock <left-dock|right-dock>  Check Sonora / dock it beside the dashboard
   health summary | report [--format html|markdown|json]
+  circadian [status|on|off|apply]  Circadian white-balance & backlight sync
+  diagnostics                  Daemon RPC latency, memory & hardware cache stats
+  backup export | restore <file>   Export or restore settings bundle (no secrets)
   photos                       List photos used by the Photo Frame & screensaver
   markets [refresh]            Show (or refresh) the crypto ticker prices
   help                         Show this help
@@ -182,6 +186,26 @@ Server: ${baseUrl} (override with XENEON_URL or XENEON_PORT)`;
         emit(true, 'health report', await req('POST', '/api/health/report', { format }));
       } else {
         emit(true, 'health summary', await req('GET', '/api/health/summary'));
+      }
+    } else if (cmd === 'circadian') {
+      const sub = cleanArgs[1] || 'status';
+      if (sub === 'on') emit(true, 'circadian on', await req('POST', '/api/circadian', { enabled: true, applyNow: true }));
+      else if (sub === 'off') emit(true, 'circadian off', await req('POST', '/api/circadian', { enabled: false }));
+      else if (sub === 'apply') emit(true, 'circadian apply', await req('POST', '/api/circadian', { applyNow: true }));
+      else emit(true, 'circadian status', await req('GET', '/api/circadian'));
+    } else if (cmd === 'diagnostics') {
+      emit(true, 'diagnostics', await req('GET', '/api/diagnostics'));
+    } else if (cmd === 'backup') {
+      const sub = cleanArgs[1] || 'export';
+      if (sub === 'export') {
+        emit(true, 'backup export', await req('GET', '/api/backup'));
+      } else if (sub === 'restore') {
+        const file = cleanArgs[2];
+        if (!file) throw new Error('Usage: xeneon-ctl backup restore <backup.json>');
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        emit(true, 'backup restore', await req('POST', '/api/backup/restore', parsed));
+      } else {
+        throw new Error('Usage: xeneon-ctl backup <export|restore <file>>');
       }
     } else if (cmd === 'photos') {
       emit(true, 'photos', await req('GET', '/api/photos'));

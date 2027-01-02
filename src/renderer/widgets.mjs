@@ -114,10 +114,12 @@ export const DEFAULT_GRID_PAGES = [
 ];
 
 export const WIDGET_CATALOG = [
-  // PC & Display (7)
+  // PC & Display (9)
   { id: 'display-controls', name: 'Display Controls', category: 'PC & Display', icon: '◐', desc: 'Backlight, brightness, contrast, white balance, overdrive & menu controls.', col: 4, row: 2 },
   { id: 'cpu-matrix', name: 'CPU & Memory', category: 'PC & Display', icon: '◈', desc: 'Live load sparkline, per-core bars, clock speed, and RAM usage.', col: 4, row: 1 },
   { id: 'gpu-radar', name: 'GPU', category: 'PC & Display', icon: '▤', desc: 'GPU load, VRAM, wattage, temperature, and fan speed.', col: 4, row: 1 },
+  { id: 'thermals-fans', name: 'Thermals, Fans & Peaks', category: 'PC & Display', icon: '🌡', desc: 'Live CPU/GPU thermal curve, chassis/GPU fan speeds, sensor source, and session peaks.', col: 4, row: 2 },
+  { id: 'win-quick-controls', name: 'Quick Controls', category: 'PC & Display', icon: '⚙', desc: 'One-tap Windows 11 tools, mic/speaker mute, circadian sync, display flip, and lean mode.', col: 4, row: 2 },
   { id: 'health-score', name: 'PC Health', category: 'PC & Display', icon: '✚', desc: '0–100 health gauge across thermals, storage, memory, and network.', col: 4, row: 2 },
   { id: 'smart-storage', name: 'Storage', category: 'PC & Display', icon: '⛁', desc: 'Drive capacity, free space, health status, and read/write speed.', col: 4, row: 1 },
   { id: 'network-quality', name: 'Network', category: 'PC & Display', icon: '⇅', desc: 'Ping latency, jitter, packet loss, and live download/upload rates.', col: 4, row: 1 },

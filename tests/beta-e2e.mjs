@@ -344,6 +344,80 @@ try {
     await tab.evaluate(`document.getElementById('btnEditDone').click()`);
     pass('Gallery duplicate & Edit mode', 'duplicate clock ticks, resize, two-tap delete');
 
+    // v1.4: Inline Page Rename (no window.prompt), New Page, two-tap Page Delete (no window.confirm)
+    await tab.evaluate(`(() => {
+      window.__dialogCalled = false;
+      window.prompt = () => { window.__dialogCalled = true; return 'BAD'; };
+      window.confirm = () => { window.__dialogCalled = true; return false; };
+    })()`);
+    await tab.evaluate(`document.getElementById('btnEditGrid').click()`);
+    await tab.evaluate(`document.getElementById('btnAddPage').click()`);
+    await tab.evaluate(`document.getElementById('btnRenamePage').click()`);
+    await tab.waitFor(`!document.getElementById('editRenameForm').classList.contains('hidden')`, 'inline rename form visible');
+    await tab.evaluate(`(() => {
+      const inp = document.getElementById('editPageNameInput');
+      inp.value = 'Thermals';
+      document.getElementById('editRenameForm').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await tab.waitFor(`document.getElementById('hdrPageTitle').textContent.trim() === 'Thermals'`, 'page renamed inline');
+
+    // Add thermals-fans & win-quick-controls to the new page and test controls
+    await tab.evaluate(`document.getElementById('btnEditAddWidget').click()`);
+    await tab.evaluate(`(() => {
+      const inp = document.getElementById('gallerySearch');
+      inp.value = '';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await tab.waitFor(`document.querySelector('[data-gadd="thermals-fans"]')`, 'thermals-fans in gallery');
+    await tab.evaluate(`document.querySelector('[data-gadd="thermals-fans"]').click()`);
+    await tab.waitFor(`document.querySelector('[data-action="reset-peaks"]')`, 'thermals-fans rendered');
+    await tab.evaluate(`document.querySelector('[data-action="reset-peaks"]').click()`);
+    await tab.waitFor(`document.getElementById('toast').textContent.includes('peaks reset')`, 'reset peaks toast');
+
+    await tab.evaluate(`document.getElementById('btnEditAddWidget').click()`);
+    await tab.waitFor(`document.querySelector('[data-gadd="win-quick-controls"]')`, 'win-quick-controls in gallery');
+    await tab.evaluate(`document.querySelector('[data-gadd="win-quick-controls"]').click()`);
+    await tab.waitFor(`document.querySelector('[data-qc-circadian]')`, 'win-quick-controls rendered');
+    await tab.evaluate(`document.querySelector('[data-qc-circadian]').click()`);
+    await tab.waitFor(`document.getElementById('toast').textContent.includes('Circadian sync')`, 'circadian toggle toast');
+    await tab.evaluate(`document.querySelector('[data-qc-perf]').click()`);
+    await tab.waitFor(`document.getElementById('toast').textContent.includes('Polling:')`, 'poll mode cycle toast');
+    await tab.evaluate(`document.getElementById('btnEditDone').click()`);
+
+    // Two-tap delete the custom page
+    await tab.evaluate(`document.getElementById('btnEditGrid').click()`);
+    const pageDelArm = await tab.evaluate(`(() => {
+      const b = document.getElementById('btnDeletePage');
+      b.click();
+      return { text: b.textContent, armed: b.classList.contains('armed') };
+    })()`);
+    assert.equal(pageDelArm.text, 'Sure?');
+    assert.equal(pageDelArm.armed, true);
+    await tab.evaluate(`document.getElementById('btnDeletePage').click()`);
+    await tab.waitFor(`document.getElementById('hdrPageTitle').textContent.trim() !== 'Thermals'`, 'page deleted two-tap');
+    await tab.evaluate(`document.getElementById('btnEditDone').click()`);
+    const dlgUsed = await tab.evaluate(`window.__dialogCalled`);
+    assert.equal(dlgUsed, false, 'prompt()/confirm() must never be called');
+    pass('v1.4 inline rename, new widgets & two-tap page delete', 'thermals-fans, quick-controls, zero native dialogs');
+
+    // v1.4: Canvas identity preservation across telemetry update & demand-driven animLoop
+    await tab.evaluate(`document.querySelector('button[data-page="system"]').click()`);
+    await tab.waitFor(`document.querySelector('canvas[data-spark="cpu"]')`, 'cpu sparkline canvas present');
+    await tab.evaluate(`window.__cpuCanvasRef = document.querySelector('canvas[data-spark="cpu"]')`);
+    await sleep(1600);
+    const sysPerf = await tab.evaluate(`({
+      sameCanvas: document.querySelector('canvas[data-spark="cpu"]') === window.__cpuCanvasRef,
+      animRunning: window.__edgeStudioDiag().animRunning,
+    })`);
+    assert.equal(sysPerf.sameCanvas, true, 'cpu sparkline canvas DOM element should be preserved across telemetry updates');
+    assert.equal(sysPerf.animRunning, false, 'animLoop should stop when viewing static System page');
+
+    await tab.evaluate(`document.querySelector('button[data-page="lounge"]').click()`);
+    await sleep(250);
+    const loungeAnim = await tab.evaluate(`window.__edgeStudioDiag().animRunning`);
+    assert.equal(loungeAnim, true, 'animLoop should run on Lounge page with ambient canvas');
+    pass('v1.4 canvas identity & demand-driven animLoop', 'preserved canvas, idle rAF stopped on system, active on lounge');
+
     allErrors.push(...tab.consoleErrors, ...tab.pageErrors, ...tab.serverErrors);
   } finally {
     await tab.close();
@@ -406,6 +480,14 @@ try {
       const len = await ccTab.evaluate(`document.getElementById('tabHost').innerText.trim().length`);
       assert.ok(len > 20, `Control Center tab '${name}' rendered empty content`);
     }
+    // v1.4: Circadian card in Display + Backup/Diagnostics in Settings
+    await ccTab.evaluate(`document.querySelector('[data-tab="display"]').click()`);
+    await ccTab.waitFor(`document.getElementById('circSave')`, 'Circadian card visible in Display tab');
+    await ccTab.evaluate(`document.querySelector('[data-tab="settings"]').click()`);
+    await ccTab.waitFor(`document.getElementById('diagBox')?.textContent.includes('Version: v1.4.0')`, 'Diagnostics loaded in Settings tab');
+    const hasBackup = await ccTab.evaluate(`Boolean(document.getElementById('btnExportBackup') && document.getElementById('backupFileInput'))`);
+    assert.equal(hasBackup, true, 'Backup export/restore controls missing in Settings');
+
     await ccTab.evaluate(`document.querySelector('[data-tab="schedule"]').click()`);
     await ccTab.waitFor('document.querySelector(".day input[type=\\"checkbox\\"]")', 'schedule day checkbox visible');
     const dayFlip = await ccTab.evaluate(`(() => {
@@ -417,7 +499,7 @@ try {
     })()`);
     assert.notEqual(dayFlip.before, dayFlip.after, 'schedule day checkbox should toggle');
     assert.equal(dayFlip.hasOnClass, dayFlip.after, 'schedule day label .on class should match checkbox state');
-    pass('Control Center flows', '8/8 tabs, preview mode, schedule day toggle');
+    pass('Control Center flows', '8/8 tabs, Circadian/Backup/Diagnostics, preview mode, schedule day toggle');
     allErrors.push(...ccTab.consoleErrors, ...ccTab.pageErrors, ...ccTab.serverErrors);
   } finally {
     await ccTab.close();

@@ -155,9 +155,78 @@ function tabDisplay(host) {
       </div>
       <div class="sub-num">Auto-dim and auto-off when you're away are in <a href="#" data-goto="settings">Settings</a>.</div>
     </div>
+    ${(() => {
+      const circ = s.circadian || {};
+      const cc = circ.config || {};
+      const tgt = circ.target || {};
+      const curRot = String(mo.rotate ?? '0');
+      return `
+      <div class="cc-card">
+        <div class="kv-row">
+          <h3>Circadian Display Sync</h3>
+          <label class="switch"><input type="checkbox" id="circOn" ${cc.enabled ? 'checked' : ''}><span></span></label>
+        </div>
+        <div class="sub-num">Phase: <strong>${esc(tgt.phase || 'day')}</strong> · Target: <strong>${esc(tgt.kelvin ?? 6500)}K</strong>${tgt.backlight != null ? ` · Backlight ${esc(tgt.backlight)}%` : ''}${tgt.sunrise && tgt.sunset ? ` · ${esc(tgt.sunrise)}–${esc(tgt.sunset)}` : ''}</div>
+        <div class="form-grid">
+          <label class="af"><span>Day Kelvin</span><input type="number" id="circDayK" min="2500" max="9500" step="100" value="${esc(cc.dayKelvin ?? 6500)}"></label>
+          <label class="af"><span>Night Kelvin</span><input type="number" id="circNightK" min="2500" max="9500" step="100" value="${esc(cc.nightKelvin ?? 3800)}"></label>
+          <label class="af"><span>Transition (min)</span><input type="number" id="circTrans" min="15" max="180" value="${esc(cc.transitionMin ?? 60)}"></label>
+        </div>
+        <div class="kv-row"><span>Also adjust backlight</span><label class="switch"><input type="checkbox" id="circBlOn" ${cc.adjustBacklight ? 'checked' : ''}><span></span></label></div>
+        <div class="form-grid">
+          <label class="af"><span>Day backlight (%)</span><input type="number" id="circDayBl" min="5" max="100" value="${esc(cc.dayBacklight ?? 80)}"></label>
+          <label class="af"><span>Night backlight (%)</span><input type="number" id="circNightBl" min="5" max="100" value="${esc(cc.nightBacklight ?? 25)}"></label>
+        </div>
+        <div class="ctrl-grid">
+          <button class="btn primary" id="circSave">Save circadian</button>
+          <button class="btn" id="circApplyNow">Apply now</button>
+        </div>
+      </div>
+      <div class="cc-card">
+        <h3>Windows Display Orientation</h3>
+        <div class="sub-num">Rotates the Xeneon Edge output through Windows display settings (0°/180° also updates remembered OSD flip).</div>
+        <div class="ctrl-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));">
+          ${[0, 180, 90, 270].map((deg) => `<button class="btn ${curRot === String(deg) ? 'active' : ''}" data-rot-deg="${deg}">${deg}°</button>`).join('')}
+        </div>
+      </div>`;
+    })()}
   </div>`;
   $('#ccBlank').onclick = run(async () => { await api('POST', '/api/hardware/power', { action: 'blank' }); toast('Screen off'); });
   $('#ccWake').onclick = run(async () => { await api('POST', '/api/hardware/power', { action: 'unblank' }); toast('Screen on'); });
+  const readCircadian = (applyNow = false) => ({
+    enabled: $('#circOn').checked,
+    dayKelvin: Number($('#circDayK').value),
+    nightKelvin: Number($('#circNightK').value),
+    transitionMin: Number($('#circTrans').value),
+    adjustBacklight: $('#circBlOn').checked,
+    dayBacklight: Number($('#circDayBl').value),
+    nightBacklight: Number($('#circNightBl').value),
+    applyNow,
+  });
+  $('#circSave').onclick = run(async () => {
+    const out = await api('POST', '/api/circadian', readCircadian(false));
+    state.snapshot.circadian = { config: out.config, target: out.target, lastApplied: out.lastApplied };
+    toast('Circadian settings saved');
+    tabDisplay(host);
+    bindCommon(host);
+  });
+  $('#circApplyNow').onclick = run(async () => {
+    const out = await api('POST', '/api/circadian', readCircadian(true));
+    state.snapshot.circadian = { config: out.config, target: out.target, lastApplied: out.lastApplied };
+    toast(`Applied ${out.target?.kelvin ?? 6500}K${out.target?.backlight != null ? ` / ${out.target.backlight}%` : ''}`);
+    tabDisplay(host);
+    bindCommon(host);
+  });
+  $$('[data-rot-deg]', host).forEach((btn) => {
+    btn.onclick = run(async () => {
+      const degrees = Number(btn.dataset.rotDeg);
+      const res = await api('POST', '/api/hardware/rotation', { degrees });
+      if (res?.hardware) state.snapshot.hardware = res.hardware;
+      toast(`Orientation set to ${degrees}°`);
+      tabDisplay(host);
+      bindCommon(host);
+    });
+  });
 }
 
 function tabTouch(host) {
@@ -230,7 +299,7 @@ function tabPresets(host) {
   });
   $$('[data-del-preset]', host).forEach((b) => {
     b.onclick = run(async () => {
-      if (!confirm('Delete this preset?')) return;
+      if (!confirmTap(b, 'Sure?')) return;
       await api('DELETE', `/api/presets/${encodeURIComponent(b.dataset.delPreset)}`);
       toast('Preset deleted');
       await loadSnapshot();
@@ -366,7 +435,7 @@ function tabDeck(host) {
     toast(`Added "${tpl.name}" page — click Save deck to keep`);
     tabDeck(host);
   };
-  $('#deckDelPage')?.addEventListener('click', () => { if (confirm('Delete this page?')) { pages.splice(state.deckPageIdx, 1); state.deckPageIdx = 0; tabDeck(host); } });
+  $('#deckDelPage')?.addEventListener('click', (e) => { if (confirmTap(e.currentTarget, 'Sure?')) { pages.splice(state.deckPageIdx, 1); state.deckPageIdx = 0; tabDeck(host); } });
   $('#deckAddKey').onclick = () => { syncFromDom(); page.tiles.push({ label: 'New key', icon: '★', color: '#38bdf8', action: { type: 'system', command: 'calculator' } }); tabDeck(host); };
   $$('[data-key-del]', host).forEach((b) => { b.onclick = () => { syncFromDom(); page.tiles.splice(Number(b.dataset.keyDel), 1); tabDeck(host); }; });
   $$('[data-key-up]', host).forEach((b) => {
@@ -383,8 +452,8 @@ function tabDeck(host) {
     toast('Deck saved');
     tabDeck(host);
   });
-  $('#deckReset').onclick = run(async () => {
-    if (!confirm('Replace all keys with the defaults?')) return;
+  $('#deckReset').onclick = run(async (e) => {
+    if (!confirmTap(e.currentTarget, 'Sure?')) return;
     const saved = await api('POST', '/api/macros/reset');
     state.deckDraft = structuredClone(saved);
     state.deckPageIdx = 0;
@@ -523,8 +592,6 @@ function tabWidgets(host) {
       const ui = await api('POST', '/api/ui-state', { gridPages: pages });
       state.snapshot.uiState = ui;
       toast(`Added ${def.name} to ${targetPage.label}`);
-      const fr = document.getElementById('cockpitPreview');
-      if (fr) fr.contentWindow?.location?.reload();
     });
   });
 
@@ -658,18 +725,111 @@ function tabSettings(host) {
       <div class="sub-num">Tip: add your game server, e.g. <code>192.0.2.10:27015</code>. The first target drives the ping number on the dashboard.</div>
     </div>
 
+    ${(() => {
+      const perf = state.snapshot.performance || ui.performance || { pollMode: 'balanced', gameAutoLean: true };
+      return `
+      <div class="cc-card">
+        <h3>Performance, Backup &amp; Diagnostics</h3>
+        <div class="form-grid">
+          <label class="af"><span>Telemetry poll rate</span>
+            <select id="perfPollMode">
+              <option value="fast" ${perf.pollMode === 'fast' ? 'selected' : ''}>Fast (1.0 s)</option>
+              <option value="balanced" ${!perf.pollMode || perf.pollMode === 'balanced' ? 'selected' : ''}>Balanced (1.5 s)</option>
+              <option value="lean" ${perf.pollMode === 'lean' ? 'selected' : ''}>Lean (3.0 s)</option>
+              <option value="eco" ${perf.pollMode === 'eco' ? 'selected' : ''}>Eco (5.0 s)</option>
+            </select>
+          </label>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span class="sub-num" style="font-size:12px;">Auto-lean during games</span>
+            <label class="switch"><input type="checkbox" id="perfGameLean" ${perf.gameAutoLean !== false ? 'checked' : ''}><span></span></label>
+          </div>
+        </div>
+        <h4>Studio Backup &amp; Restore</h4>
+        <div class="ctrl-grid">
+          <button class="btn" id="btnExportBackup">Export backup</button>
+          <label class="btn" style="cursor:pointer;text-align:center;">Restore backup…<input type="file" id="backupFileInput" accept=".json,application/json" hidden></label>
+        </div>
+        <div class="sub-num">Exports layouts, themes, custom presets, deck, schedule, tasks, counters, and non-secret settings (tokens &amp; passwords are never exported).</div>
+        <h4>Live Diagnostics</h4>
+        <pre class="diag-pre" id="diagBox">Loading diagnostics…</pre>
+        <div class="ctrl-grid">
+          <button class="btn" id="btnRefreshDiag">Refresh diagnostics</button>
+          <button class="btn" id="btnCopyDiag">Copy JSON</button>
+        </div>
+      </div>`;
+    })()}
+
     <div class="cc-card">
       <h3>Command line</h3>
       <pre class="cli">xeneon-ctl status
 xeneon-ctl set backlight 75
 xeneon-ctl kelvin 4200
+xeneon-ctl circadian status
 xeneon-ctl preset apply battlestation
 xeneon-ctl sonora dock left-dock
+xeneon-ctl diagnostics
+xeneon-ctl backup export
 xeneon-ctl health report --format html</pre>
       <div class="sub-num">Local API: <code>${esc(location.origin)}/api</code> — only reachable from this PC; other websites are blocked.</div>
     </div>
   </div>
   <div class="save-bar"><span class="sub-num">Secrets are stored only on this PC and never shown again.</span><button class="btn primary" id="saveSettings">Save settings</button></div>`;
+
+  const collectPerf = () => ({
+    pollMode: $('#perfPollMode').value,
+    gameAutoLean: $('#perfGameLean').checked,
+  });
+  let lastDiag = null;
+  const loadDiagnostics = async () => {
+    const box = $('#diagBox');
+    if (!box) return;
+    try {
+      const d = await api('GET', '/api/diagnostics');
+      lastDiag = d;
+      box.textContent = [
+        `Version: v${d.app?.version} (${d.app?.platform}, Node ${d.app?.node}) · Uptime: ${d.app?.uptimeSec}s`,
+        `Memory: RSS ${d.memory?.rssMb} MB · Heap ${d.memory?.heapUsedMb}/${d.memory?.heapTotalMb} MB · WS clients: ${d.wsClients}`,
+        `Polling: ${d.performance?.pollMode} (${d.performance?.effectivePollMs} ms)${d.performance?.gameLeanActive ? ' [game-lean]' : ''}${d.performance?.suspended ? ' [suspended]' : ''}`,
+        `Daemon: ${d.daemon?.mode || 'unknown'} · RPC calls: ${d.daemon?.rpc?.calls ?? 0} (err ${d.daemon?.rpc?.errors ?? 0}, avg ${d.daemon?.rpc?.avgMs ?? 0} ms)`,
+        `Hardware cache: ${d.hardware?.cacheFresh ? 'fresh' : 'stale'} (${d.hardware?.cacheAgeMs ?? '—'} ms) · Idle: ${d.hardware?.idleState}`,
+        `Circadian: ${d.circadian?.config?.enabled ? `on (${d.circadian?.target?.phase}, ${d.circadian?.target?.kelvin}K)` : 'off'}`,
+      ].join('\n');
+    } catch (e) {
+      box.textContent = `Diagnostics unavailable: ${e.message}`;
+    }
+  };
+  loadDiagnostics();
+  const pushPerfLive = run(async () => {
+    const performance = collectPerf();
+    state.snapshot.uiState = await api('POST', '/api/ui-state', { performance });
+    state.snapshot.performance = { ...(state.snapshot.performance || {}), ...performance };
+    toast(`Polling: ${performance.pollMode}`);
+    loadDiagnostics();
+  });
+  $('#perfPollMode').onchange = pushPerfLive;
+  $('#perfGameLean').onchange = pushPerfLive;
+  $('#btnRefreshDiag').onclick = () => loadDiagnostics();
+  $('#btnCopyDiag').onclick = run(async () => {
+    const data = lastDiag || await api('GET', '/api/diagnostics');
+    await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
+    toast('Diagnostics copied');
+  });
+  $('#btnExportBackup').onclick = run(async () => {
+    const res = await fetch('/api/backup');
+    if (!res.ok) throw new Error(`Backup HTTP ${res.status}`);
+    const text = await res.text();
+    download(`edge-studio-backup-${new Date().toISOString().slice(0, 10)}.json`, text, 'application/json');
+    toast('Backup exported');
+  });
+  $('#backupFileInput').onchange = run(async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const bundle = JSON.parse(await file.text());
+    const out = await api('POST', '/api/backup/restore', bundle);
+    const r = out?.restored || {};
+    toast(`Restored (${r.presets || 0} presets, ${r.macroPages || 0} deck pages, ${r.scheduleRules || 0} rules)`);
+    await loadSnapshot();
+  });
 
   const collect = () => {
     const rawTargets = $('#pingTargets').value.split(',').map((x) => x.trim()).filter(Boolean);
@@ -715,6 +875,7 @@ xeneon-ctl health report --format html</pre>
         dimBacklight: Math.round(idleLevel),
         blankAfterSec: Math.round(idleBlank * 60),
       },
+      performance: collectPerf(),
       ...(auto.supported ? { autostart: $('#setAutostart').checked } : {}),
     };
   };
@@ -728,7 +889,9 @@ xeneon-ctl health report --format html</pre>
     state.snapshot.uiState = await api('POST', '/api/ui-state', {
       screensaver: { idleMin: Number($('#ssIdle').value), scene: $('#ssScene').value, showClock: $('#ssClockOn').checked },
       autoCycleSec: Number($('#autoCycle').value),
+      performance: collectPerf(),
     });
+    state.snapshot.performance = { ...(state.snapshot.performance || {}), ...collectPerf() };
     const coins = $('#mktCoins').value.split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
     const prevCoins = state.snapshot.desk?.marketConfig?.coins || [];
     if (coins.length && coins.join(',') !== prevCoins.join(',')) {
@@ -736,12 +899,13 @@ xeneon-ctl health report --format html</pre>
     }
     if (!quiet) toast('Settings saved');
   };
-  $('#saveSettings').onclick = run(async () => { await save(); tabSettings(host); });
+  $('#saveSettings').onclick = run(async () => { await save(); tabSettings(host); bindCommon(host); });
   $('#wFind').onclick = run(async () => {
     const out = await api('POST', '/api/integrations/weather/location', { city: $('#wCity').value });
     toast(`Weather set to ${out.location.city}`);
     state.settings = await api('GET', '/api/settings');
     tabSettings(host);
+    bindCommon(host);
   });
   $('#calRefresh').onclick = run(async () => {
     await save(true);
@@ -754,6 +918,7 @@ xeneon-ctl health report --format html</pre>
     toast(`Connected — ${states.length} entit${states.length === 1 ? 'y' : 'ies'} loaded`);
     state.settings = await api('GET', '/api/settings');
     tabSettings(host);
+    bindCommon(host);
   });
   $('#hookTest').onclick = run(async () => {
     await save(true);
@@ -764,6 +929,14 @@ xeneon-ctl health report --format html</pre>
 }
 
 const TABS = { display: tabDisplay, touch: tabTouch, presets: tabPresets, health: tabHealth, deck: tabDeck, schedule: tabSchedule, widgets: tabWidgets, settings: tabSettings };
+
+function updateModeBadge(snap) {
+  const probe = snap?.hardware?.probe || {};
+  const badge = document.getElementById('ccModeBadge');
+  if (!badge) return;
+  badge.textContent = probe.mode === 'virtual' ? 'Demo mode — Edge not detected' : probe.hidConnected ? 'Xeneon Edge connected' : 'Edge not detected';
+  badge.className = `badge-chip ${probe.mode !== 'virtual' && probe.hidConnected ? '' : 'warn'}`;
+}
 
 function renderTab() {
   const host = document.getElementById('tabHost');
@@ -805,6 +978,45 @@ function selectTab(tab) {
   renderTab();
 }
 
+let ccWsRetryMs = 1500;
+function connectControlWs() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onopen = () => { ccWsRetryMs = 1500; };
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (!state.snapshot) return;
+      if (msg.type === 'hardware') {
+        state.snapshot.hardware = msg.data;
+        updateModeBadge(state.snapshot);
+      } else if (msg.type === 'telemetry') {
+        state.snapshot.telemetry = msg.data.telemetry;
+        state.snapshot.health = { ...state.snapshot.health, ...msg.data.health };
+        if (msg.data.performance) state.snapshot.performance = msg.data.performance;
+      } else if (msg.type === 'uiState') {
+        state.snapshot.uiState = msg.data;
+        if (msg.data?.theme) document.body.dataset.theme = msg.data.theme;
+        if (msg.data?.circadian) state.snapshot.circadian = { ...(state.snapshot.circadian || {}), config: msg.data.circadian };
+        if (msg.data?.performance) state.snapshot.performance = { ...(state.snapshot.performance || {}), ...msg.data.performance };
+      } else if (msg.type === 'preset' && msg.data?.name) {
+        state.snapshot.activePreset = msg.data.name;
+      } else if (msg.type === 'photos') {
+        state.snapshot.photos = msg.data;
+      } else if (msg.type === 'customWidgets') {
+        state.snapshot.customWidgets = msg.data;
+      } else if (msg.type === 'sonora') {
+        state.snapshot.sonora = msg.data;
+      }
+    } catch {}
+  };
+  ws.onclose = () => {
+    const wait = ccWsRetryMs;
+    ccWsRetryMs = Math.min(15000, Math.round(ccWsRetryMs * 1.8));
+    setTimeout(connectControlWs, wait);
+  };
+}
+
 $$('.cc-nav-btn').forEach((btn) => { btn.onclick = () => selectTab(btn.dataset.tab); });
 const dashLink = document.querySelector('a[href="/cockpit"]');
 if (dashLink) {
@@ -817,4 +1029,4 @@ if (dashLink) {
   });
 }
 
-loadSnapshot().catch((e) => toast(e.message));
+loadSnapshot().then(connectControlWs).catch((e) => { toast(e.message); connectControlWs(); });

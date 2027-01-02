@@ -56,6 +56,10 @@ export class HealthMonitor extends EventEmitter {
     this.alertLog = [];
     this._lastFiredAt = new Map();
     this.latest = null;
+    this._sinceFlush = 0;
+    this._pendingLines = [];
+    this._flushing = false;
+    this._dirEnsured = false;
     this.peaks = {
       cpuTempC: 0,
       gpuTempC: 0,
@@ -65,6 +69,21 @@ export class HealthMonitor extends EventEmitter {
       maxPowerW: 0,
       maxPingMs: 0,
     };
+  }
+
+  /** Reset recorded session peak telemetry values. */
+  resetPeaks() {
+    const m = this.latest?.metrics || null;
+    this.peaks = {
+      cpuTempC: m?.cpuTempC ?? 0,
+      gpuTempC: m?.gpuTempC ?? 0,
+      cpuLoadPct: m?.cpuLoadPct ?? 0,
+      gpuLoadPct: m?.gpuLoadPct ?? 0,
+      ramUsedPct: m?.ramUsedPct ?? 0,
+      maxPowerW: m?.gpuPowerW ?? 0,
+      maxPingMs: m?.pingMs ?? 0,
+    };
+    return { ...this.peaks };
   }
 
   /** Update alert thresholds / enable flags from the Settings UI. */
@@ -231,17 +250,13 @@ export class HealthMonitor extends EventEmitter {
     });
     if (this.history.length > this.historyCapacity) this.history.shift();
 
-    this._sinceFlush = (this._sinceFlush || 0) + 1;
-    if (this.historyFile && this._sinceFlush >= 10) {
-      this._sinceFlush = 0;
-      try {
-        fs.mkdirSync(path.dirname(this.historyFile), { recursive: true });
-        if (fs.existsSync(this.historyFile) && fs.statSync(this.historyFile).size > 5 * 1024 * 1024) {
-          fs.renameSync(this.historyFile, `${this.historyFile}.1`);
-        }
-        fs.appendFileSync(this.historyFile, `${JSON.stringify(this.history[this.history.length - 1])}\n`);
-      } catch {
-        // Non-fatal
+    this._sinceFlush += 1;
+    if (this.historyFile) {
+      this._pendingLines.push(JSON.stringify(this.history[this.history.length - 1]));
+      if (this._pendingLines.length > 100) this._pendingLines.splice(0, this._pendingLines.length - 100);
+      if (this._sinceFlush >= 10) {
+        this._sinceFlush = 0;
+        this._flushHistoryAsync();
       }
     }
 
@@ -254,6 +269,35 @@ export class HealthMonitor extends EventEmitter {
       newAlerts,
       recommendations: this._buildRecommendations(m, scored.subScores),
     };
+  }
+
+  _flushHistoryAsync() {
+    if (!this.historyFile || this._flushing || !this._pendingLines.length) return;
+    this._flushing = true;
+    const chunk = `${this._pendingLines.join('\n')}\n`;
+    this._pendingLines = [];
+    const file = this.historyFile;
+    (async () => {
+      try {
+        if (!this._dirEnsured) {
+          await fs.promises.mkdir(path.dirname(file), { recursive: true });
+          this._dirEnsured = true;
+        }
+        try {
+          const st = await fs.promises.stat(file);
+          if (st.size > 5 * 1024 * 1024) {
+            await fs.promises.rename(file, `${file}.1`);
+          }
+        } catch {
+          // File may not exist yet
+        }
+        await fs.promises.appendFile(file, chunk);
+      } catch {
+        // Non-fatal
+      } finally {
+        this._flushing = false;
+      }
+    })();
   }
 
   getSummary() {

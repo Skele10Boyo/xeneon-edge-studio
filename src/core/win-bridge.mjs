@@ -41,7 +41,7 @@ export function parseSmiNumber(field) {
 function execCmd(cmd, args, timeout = 2500) {
   return new Promise((resolve) => {
     execFile(cmd, args, { timeout, windowsHide: true }, (err, stdout) => {
-      resolve({ ok: !err, stdout: String(stdout || '') });
+      resolve({ ok: !err, stdout: String(stdout || ''), code: err?.code || null });
     });
   });
 }
@@ -90,6 +90,15 @@ export class PlatformBridge {
     this._reprobeTimer = null;
     this._reprobing = false;
     this._lastWinRates = { rxKbps: 0, txKbps: 0 };
+    this._rpcStats = { calls: 0, errors: 0, timeouts: 0, lastMs: 0, avgMs: 0 };
+    this._telemetryInFlight = null;
+    this._hasNvidiaSmi = null;
+    this._posixDiskCache = null;
+    this._posixDiskAt = 0;
+    this._posixPsCache = null;
+    this._posixPsAt = 0;
+    this._posixGpuCache = null;
+    this._posixGpuAt = 0;
   }
 
   async init() {
@@ -150,6 +159,12 @@ export class PlatformBridge {
       ps.stdout.on('data', (chunk) => {
         if (this._psProc !== ps) return;
         this._stdoutBuf += chunk;
+        if (this._stdoutBuf.length > 4 * 1024 * 1024) {
+          this._stdoutBuf = '';
+          this._appendStderr('\n[bridge] stdout buffer exceeded 4 MB; reset\n');
+          this._rejectAllPending(new Error('Win32 daemon stdout buffer overflow'));
+          return;
+        }
         let idx;
         while ((idx = this._stdoutBuf.indexOf('\n')) >= 0) {
           const line = this._stdoutBuf.slice(0, idx).trim();
@@ -272,14 +287,24 @@ export class PlatformBridge {
       return Promise.reject(new Error('Win32 daemon stdin is closed'));
     }
     const id = ++this._rpcSeq;
+    const startedAt = performance.now();
+    const recordLatency = (isError = false, isTimeout = false) => {
+      const ms = Number((performance.now() - startedAt).toFixed(2));
+      this._rpcStats.calls += 1;
+      this._rpcStats.lastMs = ms;
+      this._rpcStats.avgMs = Number((this._rpcStats.calls === 1 ? ms : this._rpcStats.avgMs * 0.8 + ms * 0.2).toFixed(2));
+      if (isError) this._rpcStats.errors += 1;
+      if (isTimeout) this._rpcStats.timeouts += 1;
+    };
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._pending.delete(id);
+        recordLatency(true, true);
         reject(new Error(`RPC timeout for ${method}`));
       }, timeoutMs);
       this._pending.set(id, {
-        resolve: (val) => { clearTimeout(timer); resolve(val); },
-        reject: (err) => { clearTimeout(timer); reject(err); },
+        resolve: (val) => { clearTimeout(timer); recordLatency(false, false); resolve(val); },
+        reject: (err) => { clearTimeout(timer); recordLatency(true, false); reject(err); },
       });
       try {
         proc.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
@@ -309,6 +334,7 @@ export class PlatformBridge {
       powershellPath: this._powershellPath,
       restartAttempts: this._restartAttempts,
       restarting: Boolean(this._restartTimer),
+      rpcStats: { ...this._rpcStats },
       lastProbe: this._lastProbe,
       lastStderr: this._lastStderr,
     };
@@ -434,7 +460,13 @@ export class PlatformBridge {
 
   async getAudioState() {
     if (this.nativeHost) {
-      return this._rpc('audio_get_sessions');
+      const state = await this._rpc('audio_get_sessions');
+      const micMuted = Boolean(state?.micMuted ?? state?.default?.micMuted);
+      return {
+        ...state,
+        micMuted,
+        default: state?.default ? { ...state.default, micMuted } : state?.default,
+      };
     }
     return this._virtualAudioState();
   }
@@ -533,14 +565,22 @@ export class PlatformBridge {
 
   async collectTelemetry() {
     if (this.nativeHost) {
-      let raw = {};
+      if (this._telemetryInFlight) return this._telemetryInFlight;
+      this._telemetryInFlight = (async () => {
+        let raw = {};
+        try {
+          raw = await this._rpc('telemetry_snapshot', {}, 10000);
+        } catch {
+          // Daemon down/restarting: still return Node-side CPU/uptime instead of failing the poll.
+          raw = {};
+        }
+        return this._normalizeWinTelemetry(raw || {});
+      })();
       try {
-        raw = await this._rpc('telemetry_snapshot', {}, 10000);
-      } catch {
-        // Daemon down/restarting: still return Node-side CPU/uptime instead of failing the poll.
-        raw = {};
+        return await this._telemetryInFlight;
+      } finally {
+        this._telemetryInFlight = null;
       }
-      return this._normalizeWinTelemetry(raw || {});
     }
     return this._collectPosixTelemetry();
   }
@@ -706,61 +746,99 @@ export class PlatformBridge {
       // Fallback
     }
 
-    // Disk usage via df
-    let diskFreePct = 62;
-    let diskTotalGb = 200;
-    let diskUsedGb = 76;
-    try {
-      const res = await execCmd('df', ['-k', '/'], 1000);
-      if (res.ok) {
-        const lines = res.stdout.trim().split('\n');
-        const cols = (lines[1] || '').trim().split(/\s+/);
-        if (cols.length >= 5) {
-          diskTotalGb = Number(((Number(cols[1]) || 0) / 1048576).toFixed(1));
-          diskUsedGb = Number(((Number(cols[2]) || 0) / 1048576).toFixed(1));
-          diskFreePct = Number((100 - (parseFloat(cols[4]) || 0)).toFixed(1));
-        }
-      }
-    } catch {
-      // Non-fatal
-    }
-
-    // Processes
-    const processes = [];
-    try {
-      // `--sort` is GNU procps only; macOS/BSD ps rejects it, so only run it on Linux.
-      const res = process.platform === 'linux'
-        ? await execCmd('ps', ['-eo', 'pid,pcpu,pmem,comm', '--sort=-pcpu'], 1000)
-        : { ok: false, stdout: '' };
-      if (res.ok) {
-        for (const line of res.stdout.trim().split('\n').slice(1, 9)) {
-          const m = line.trim().match(/^(\d+)\s+([\d.]+)\s+([\d.]+)\s+(.+)$/);
-          if (m) {
-            processes.push({
-              pid: Number(m[1]),
-              cpuPct: Number(m[2]),
-              ramMb: Number(((Number(m[3]) / 100) * totalGb * 1024).toFixed(1)),
-              name: path.basename(m[4]),
-            });
+    // Disk usage via built-in statfsSync (fallback to df only if unavailable)
+    const nowMs = Date.now();
+    let diskFreePct = this._posixDiskCache?.diskFreePct ?? 62;
+    let diskTotalGb = this._posixDiskCache?.diskTotalGb ?? 200;
+    let diskUsedGb = this._posixDiskCache?.diskUsedGb ?? 76;
+    if (!this._posixDiskCache || nowMs - this._posixDiskAt >= 10000) {
+      let readOk = false;
+      try {
+        if (typeof fs.statfsSync === 'function') {
+          const st = fs.statfsSync('/');
+          const totalBytes = st.bsize * st.blocks;
+          const availBytes = st.bsize * st.bavail;
+          if (totalBytes > 0) {
+            diskTotalGb = Number((totalBytes / 1073741824).toFixed(1));
+            diskUsedGb = Number(((totalBytes - availBytes) / 1073741824).toFixed(1));
+            diskFreePct = Number(((availBytes / totalBytes) * 100).toFixed(1));
+            readOk = true;
           }
         }
+      } catch {
+        // Fallback to df below
       }
-    } catch {
-      // Non-fatal
-    }
-
-    // GPU: only report real numbers (nvidia-smi when present); otherwise leave empty
-    const gpus = [];
-    try {
-      const smi = await execCmd('nvidia-smi', ['--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed', '--format=csv,noheader,nounits'], 1500);
-      if (smi.ok) {
-        for (const line of smi.stdout.trim().split('\n')) {
-          const c = line.split(',').map((x) => x.trim());
-          if (c.length >= 7) gpus.push({ name: c[0], loadPct: parseSmiNumber(c[1]), vramUsedMb: parseSmiNumber(c[2]), vramTotalMb: parseSmiNumber(c[3]), tempC: parseSmiNumber(c[4]), powerW: parseSmiNumber(c[5]), fanPct: parseSmiNumber(c[6]) });
+      if (!readOk) {
+        try {
+          const res = await execCmd('df', ['-k', '/'], 1000);
+          if (res.ok) {
+            const lines = res.stdout.trim().split('\n');
+            const cols = (lines[1] || '').trim().split(/\s+/);
+            if (cols.length >= 5) {
+              diskTotalGb = Number(((Number(cols[1]) || 0) / 1048576).toFixed(1));
+              diskUsedGb = Number(((Number(cols[2]) || 0) / 1048576).toFixed(1));
+              diskFreePct = Number((100 - (parseFloat(cols[4]) || 0)).toFixed(1));
+            }
+          }
+        } catch {
+          // Non-fatal
         }
       }
-    } catch {
-      // no NVIDIA GPU
+      this._posixDiskCache = { diskTotalGb, diskUsedGb, diskFreePct };
+      this._posixDiskAt = nowMs;
+    }
+
+    // Processes (cached 4s to avoid spawning ps every tick)
+    let processes = this._posixPsCache || [];
+    if (!this._posixPsCache || nowMs - this._posixPsAt >= 4000) {
+      const fresh = [];
+      try {
+        // `--sort` is GNU procps only; macOS/BSD ps rejects it, so only run it on Linux.
+        const res = process.platform === 'linux'
+          ? await execCmd('ps', ['-eo', 'pid,pcpu,pmem,comm', '--sort=-pcpu'], 1000)
+          : { ok: false, stdout: '' };
+        if (res.ok) {
+          for (const line of res.stdout.trim().split('\n').slice(1, 9)) {
+            const m = line.trim().match(/^(\d+)\s+([\d.]+)\s+([\d.]+)\s+(.+)$/);
+            if (m) {
+              fresh.push({
+                pid: Number(m[1]),
+                cpuPct: Number(m[2]),
+                ramMb: Number(((Number(m[3]) / 100) * totalGb * 1024).toFixed(1)),
+                name: path.basename(m[4]),
+              });
+            }
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+      processes = fresh;
+      this._posixPsCache = fresh;
+      this._posixPsAt = nowMs;
+    }
+
+    // GPU: detect nvidia-smi presence once and cache samples for 4s
+    let gpus = this._posixGpuCache || [];
+    if (this._hasNvidiaSmi !== false && (!this._posixGpuCache || nowMs - this._posixGpuAt >= 4000)) {
+      const freshGpus = [];
+      try {
+        const smi = await execCmd('nvidia-smi', ['--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed', '--format=csv,noheader,nounits'], 1500);
+        if (smi.ok) {
+          this._hasNvidiaSmi = true;
+          for (const line of smi.stdout.trim().split('\n')) {
+            const c = line.split(',').map((x) => x.trim());
+            if (c.length >= 7) freshGpus.push({ name: c[0], loadPct: parseSmiNumber(c[1]), vramUsedMb: parseSmiNumber(c[2]), vramTotalMb: parseSmiNumber(c[3]), tempC: parseSmiNumber(c[4]), powerW: parseSmiNumber(c[5]), fanPct: parseSmiNumber(c[6]) });
+          }
+        } else if (smi.code === 'ENOENT' || this._hasNvidiaSmi === null) {
+          this._hasNvidiaSmi = false;
+        }
+      } catch {
+        if (this._hasNvidiaSmi === null) this._hasNvidiaSmi = false;
+      }
+      gpus = freshGpus;
+      this._posixGpuCache = freshGpus;
+      this._posixGpuAt = nowMs;
     }
     const audio = this._virtualAudioState();
 

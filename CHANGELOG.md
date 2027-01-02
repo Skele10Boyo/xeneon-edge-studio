@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.4.0
+
+Performance overhaul, anti-stampede hardware caching, Circadian Display Sync, two new PC & Display widgets, Studio Backup & Restore, live diagnostics, and Windows 11 desktop shell polish.
+
+**Performance & native Windows daemon**
+- Rebuilt `src/native/win-xeneon-daemon.ps1` telemetry collection with zero-WMI APIs (`GetSystemTimes` delta CPU, `GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`, `NetworkInterface.GetAllNetworkInterfaces()`, single-pass process enumeration with full handle disposal), `QueryFullProcessImageName` lookup, zero-allocation `WH_MOUSE_LL` hook (`Marshal.ReadInt32`/`ReadIntPtr` + `ThreadPriority.Highest`), cached HID/GDI paths with disconnect invalidation, `SafeRelease` COM RCW cleanup across Core Audio methods, native `micMuted` reporting, 30-tick LHM/OHM backoff, and cached `nvidia-smi`/disk/WinRT metadata polls.
+- Added RPC latency/error/timeout tracking (`diagnostics()`), 4 MB stdout overflow guard, in-flight telemetry deduplication, and cached POSIX `statfsSync`/`ps`/GPU telemetry in `win-bridge.mjs`.
+- Eliminated DDC/I2C and HID stampedes in `HardwareController` with a 2 s readable cache, 35 ms DDC spacing on Windows, targeted single-channel readbacks after writes, cached firmware version while connected, and `setRotation(degrees)` (Windows 0°/90°/180°/270° with remembered 0°/180° OSD flip).
+- Switched `HealthMonitor` JSONL history writes to buffered async `fs.promises`, added `resetPeaks()`, short-circuited `ws-lite.mjs` broadcasts when 0 clients are connected, and added `ETag`/`If-None-Match` (`304`) + `Cache-Control: no-cache` for static renderer assets.
+
+**New features & Windows 11 readiness**
+- **Circadian Display Sync** (`src/core/circadian.mjs`, `/api/circadian`, Control Center → Display): smooth cosine-ramped white-balance (Kelvin) and optional backlight transitions between day and night targets using local sunrise/sunset with `±100K` / `±3%` hysteresis.
+- **2 new widgets (35 total — 34 built-in + Custom Widget):** **Thermals, Fans & Peaks** (`thermals-fans`, dual CPU/GPU temperature curve, fan RPM/pct chips, sensor source badge, and session peaks with `Reset peaks`) and **Quick Controls** (`win-quick-controls`, speaker/mic mute, Circadian toggle, polling mode cycle, 180° flip, screen off, and Windows 11 system quick actions).
+- **Adaptive Polling & Game Auto-Lean** (`fast` 1s / `balanced` 1.5s / `lean` 3s / `eco` 5s, plus automatic lean throttling when a game preset app is in front or when Windows suspends/locks).
+- **Full Studio Backup & Restore** (`src/core/backup-bundle.mjs`, `GET /api/backup`, `POST /api/backup/restore`): portable JSON bundle exporting layouts, themes, custom presets, deck, schedule, tasks, counters, countdowns, and non-secret settings while stripping tokens/passwords and preserving local credentials on restore.
+- **Live Diagnostics** (`GET /api/diagnostics`, Control Center → Settings) and new CLI commands: `xeneon-ctl circadian [status|on|off|apply]`, `xeneon-ctl diagnostics`, and `xeneon-ctl backup export | restore <file>`.
+- Upgraded Electron shell (`main.cjs`): 64×64 anti-aliased rounded-squircle icon, `powerMonitor` suspend/lock/resume/unlock hooks, and dynamic tray menu with Preset radio submenu, Circadian toggle, Performance Profile submenu, and `Open data folder`.
+
+**Renderer smoothness, UX & accessibility**
+- Added surgical in-place telemetry DOM patching (`patchTelemetryTiles()`) preserving `<canvas>` identity and process table scroll positions, demand-driven `requestAnimationFrame` loop (stops when hidden, powered off, game-lean, or showing static pages), direct WS state updates eliminating `/api/status` stampedes (90 s fallback resync), `throttleAsync(..., 120)` slider throttling, CSS `contain: layout style paint` on `.tile`, `content-visibility: auto` on gallery cards, and gradient hoisting + `clientWidth`/`clientHeight` sizing in `charts.mjs`.
+- Replaced all browser `prompt()` and `confirm()` calls in Cockpit and Control Center with an inline page rename form and two-tap `confirmTap` buttons; added `inert` background locking and focus capture/restore for overlays; added live WS sync in Control Center (removing preview iframe reloads).
+
 ## 1.3.3
 
 Interactive beta-testing pass, responsive layout & widget polish, real-world calendar and custom-widget SDK fixes, and automated Windows release builds.

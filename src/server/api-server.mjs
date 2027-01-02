@@ -30,6 +30,8 @@ import {
   toggleHomeAssistantEntity,
 } from '../core/integrations.mjs';
 import { MENU_ONLY_SETTINGS, MENU_ONLY_MAP, READABLE_SETTINGS } from '../core/protocol-spec.mjs';
+import { sanitizeCircadian, computeCircadianTarget, CircadianController } from '../core/circadian.mjs';
+import { createBackupBundle, validateAndApplyBackup } from '../core/backup-bundle.mjs';
 import { attachWsServer } from './ws-lite.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -239,6 +241,23 @@ export function sanitizeAutoCycle(raw) {
   return Math.max(10, Math.min(3600, n));
 }
 
+export const POLL_MODE_MS = Object.freeze({
+  fast: 1000,
+  balanced: 1500,
+  lean: 3000,
+  eco: 5000,
+});
+
+/** Adaptive telemetry polling profile and game auto-lean preference. */
+export function sanitizePerformance(raw = {}) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const pollMode = Object.prototype.hasOwnProperty.call(POLL_MODE_MS, r.pollMode) ? r.pollMode : 'balanced';
+  return {
+    pollMode,
+    gameAutoLean: r.gameAutoLean === undefined ? true : Boolean(r.gameAutoLean),
+  };
+}
+
 async function readResponseTextLimited(res, maxBytes = 2 * 1024 * 1024) {
   if (!res.body?.getReader) {
     const text = await res.text();
@@ -274,7 +293,7 @@ export async function createXeneonServer(opts = {}) {
   const host = opts.host || '127.0.0.1';
   const port = opts.port ?? Number(process.env.XENEON_PORT || APP_DEFAULTS.port);
   const dataDir = path.resolve(opts.dataDir || process.env.XENEON_DATA_DIR || path.join(process.cwd(), '.xeneon-data'));
-  const pollIntervalMs = opts.pollIntervalMs ?? 1500;
+  const explicitPollIntervalMs = opts.pollIntervalMs;
   const enableBackgroundJobs = opts.backgroundJobs !== false;
 
   const bridge = new PlatformBridge({ forceVirtual: Boolean(opts.forceVirtual) });
@@ -288,6 +307,9 @@ export async function createXeneonServer(opts = {}) {
   const autostart = opts.autostart || new AutostartManager();
   const deskApps = new DeskAppsManager({ dataDir });
   const photos = new PhotoLibrary({ dataDir });
+  const circadian = new CircadianController();
+  let systemSuspended = false;
+  let gameLeanActive = false;
 
   // Seed one sample custom widget (shows how the iCUE-compatible widget API works)
   if (customWidgets.listWidgets().length === 0) {
@@ -328,6 +350,8 @@ export async function createXeneonServer(opts = {}) {
   uiState.calendarError ??= null;
   uiState.screensaver = sanitizeScreensaver(uiState.screensaver);
   uiState.autoCycleSec = sanitizeAutoCycle(uiState.autoCycleSec);
+  uiState.circadian = sanitizeCircadian(uiState.circadian);
+  uiState.performance = sanitizePerformance(uiState.performance);
   if (typeof uiState.autoSwitchEnabled === 'boolean') presets.autoSwitchEnabled = uiState.autoSwitchEnabled;
   // Remove placeholder data written by pre-1.1 builds
   delete uiState.smartHomeEntities;
@@ -342,6 +366,41 @@ export async function createXeneonServer(opts = {}) {
   const haCfg = () => ({ url: integ().homeAssistantUrl, token: integ().homeAssistantToken });
   const haConfigured = () => Boolean(integ().homeAssistantUrl && integ().homeAssistantToken);
   const runtime = { haStates: [], haError: null, weatherError: null };
+
+  const isGameExe = (exe) => {
+    const target = String(exe || '').trim().toLowerCase();
+    if (!target) return false;
+    return presets.listPresets().some((p) => (p.name === 'competitive-gaming' || !p.builtin)
+      && Array.isArray(p.autoApps)
+      && p.autoApps.some((a) => String(a || '').trim().toLowerCase() === target));
+  };
+
+  const effectivePollMs = () => {
+    if (explicitPollIntervalMs !== undefined) return explicitPollIntervalMs;
+    const base = POLL_MODE_MS[uiState.performance?.pollMode] || POLL_MODE_MS.balanced;
+    if (systemSuspended) return Math.max(base, 5000);
+    if (gameLeanActive && uiState.performance?.gameAutoLean) return Math.max(base, 3000);
+    return base;
+  };
+
+  const perfPayload = () => ({
+    ...uiState.performance,
+    gameLeanActive: Boolean(gameLeanActive && uiState.performance?.gameAutoLean),
+    suspended: systemSuspended,
+    effectivePollMs: effectivePollMs(),
+  });
+
+  const circadianStatus = () => {
+    const target = computeCircadianTarget(uiState.circadian, {
+      sunriseIso: uiState.weatherCache?.sunrise || null,
+      sunsetIso: uiState.weatherCache?.sunset || null,
+    });
+    return {
+      config: { ...uiState.circadian },
+      target,
+      lastApplied: circadian.lastApplied ? { ...circadian.lastApplied } : null,
+    };
+  };
 
   const obs = new ObsWebSocketClient({
     host: integ().obsHost,
@@ -365,6 +424,8 @@ export async function createXeneonServer(opts = {}) {
       runtime.weatherError = e.message;
     }
     await deskApps.refreshAirQuality(integ().weatherLat, integ().weatherLon).catch(() => {});
+    broadcast({ type: 'uiState', data: publicUiState() });
+    broadcast({ type: 'desk', data: deskApps.getSnapshot() });
     return uiState.weatherCache;
   }
 
@@ -372,6 +433,7 @@ export async function createXeneonServer(opts = {}) {
     if (!integ().icsUrl) {
       uiState.calendarCache = [];
       uiState.calendarError = null;
+      broadcast({ type: 'uiState', data: publicUiState() });
       return [];
     }
     try {
@@ -384,6 +446,7 @@ export async function createXeneonServer(opts = {}) {
     } catch (e) {
       uiState.calendarError = e.message;
     }
+    broadcast({ type: 'uiState', data: publicUiState() });
     return uiState.calendarCache;
   }
 
@@ -391,6 +454,7 @@ export async function createXeneonServer(opts = {}) {
     if (!haConfigured() || !integ().homeAssistantEntities.length) {
       runtime.haStates = [];
       runtime.haError = null;
+      broadcast({ type: 'smartHome', data: { configured: haConfigured(), entities: runtime.haStates, error: runtime.haError } });
       return runtime.haStates;
     }
     try {
@@ -399,6 +463,7 @@ export async function createXeneonServer(opts = {}) {
     } catch (e) {
       runtime.haError = e.message;
     }
+    broadcast({ type: 'smartHome', data: { configured: haConfigured(), entities: runtime.haStates, error: runtime.haError } });
     return runtime.haStates;
   }
 
@@ -536,6 +601,8 @@ export async function createXeneonServer(opts = {}) {
       desk: deskApps.getSnapshot(),
       photos: photos.list(),
       integrationStatus: integrationStatus(),
+      circadian: circadianStatus(),
+      performance: perfPayload(),
       uiState: publicUiState(),
       schema: { readable: READABLE_SETTINGS, menuOnly: MENU_ONLY_SETTINGS },
     };
@@ -547,6 +614,8 @@ export async function createXeneonServer(opts = {}) {
       idlePolicy: hw.idlePolicy,
       alertRules: health.rules.map((r) => ({ id: r.id, label: r.label, metric: r.metric, op: r.op, threshold: r.threshold, enabled: r.enabled !== false })),
       autostart: autostart.status(),
+      circadian: circadianStatus(),
+      performance: perfPayload(),
       status: integrationStatus(),
     };
   }
@@ -616,6 +685,12 @@ export async function createXeneonServer(opts = {}) {
       if (['homeAssistantUrl', 'homeAssistantToken', 'homeAssistantEntities'].some((k) => k in incoming)) refreshHomeAssistant().catch(() => {});
     }
     if (body.idlePolicy) uiState.idlePolicy = hw.setIdlePolicy({ ...hw.idlePolicy, ...body.idlePolicy });
+    if (body.circadian && typeof body.circadian === 'object') {
+      uiState.circadian = sanitizeCircadian({ ...uiState.circadian, ...body.circadian });
+    }
+    if (body.performance && typeof body.performance === 'object') {
+      uiState.performance = sanitizePerformance({ ...uiState.performance, ...body.performance });
+    }
     if (Array.isArray(body.alertRules)) {
       health.updateRules(body.alertRules);
       uiState.alertRules = health.rules.map((r) => ({ id: r.id, threshold: r.threshold, enabled: r.enabled !== false }));
@@ -713,6 +788,14 @@ export async function createXeneonServer(opts = {}) {
             uiState.idlePolicy = hw.setIdlePolicy(body);
             persist();
             return sendJson(res, 200, { ok: true, data: uiState.idlePolicy });
+          }
+
+          case 'POST /api/hardware/rotation': {
+            const body = await readBody(req);
+            const rot = await hw.setRotation(Number(body.degrees));
+            const hwStatus = await hw.getStatus();
+            broadcast({ type: 'hardware', data: hwStatus });
+            return sendJson(res, 200, { ok: true, data: { ...rot, hardware: hwStatus } });
           }
 
           case 'POST /api/osd/action': {
@@ -826,6 +909,21 @@ export async function createXeneonServer(opts = {}) {
             return;
           }
 
+          case 'POST /api/health/reset-peaks': {
+            const peaks = health.resetPeaks();
+            const scored = health.latest || { score: 100, grade: 'A', subScores: {}, alerts: [] };
+            broadcast({
+              type: 'telemetry',
+              data: {
+                telemetry: latestTelemetry,
+                health: { score: scored.score, grade: scored.grade, subScores: scored.subScores, alerts: scored.alerts, peaks },
+                sonora: sonora.getStatus(),
+                performance: perfPayload(),
+              },
+            });
+            return sendJson(res, 200, { ok: true, data: { peaks } });
+          }
+
           case 'GET /api/network':
             return sendJson(res, 200, { ok: true, data: netProbe.getSummary() });
 
@@ -834,11 +932,15 @@ export async function createXeneonServer(opts = {}) {
 
           case 'POST /api/audio': {
             const body = await readBody(req);
-            if (body.action === 'master-volume') return sendJson(res, 200, { ok: true, data: await bridge.setMasterVolume(body.volume) });
-            if (body.action === 'session') return sendJson(res, 200, { ok: true, data: await bridge.setSessionVolume(body.id, body.volume, body.muted) });
-            if (body.action === 'mic-mute') return sendJson(res, 200, { ok: true, data: await bridge.toggleMicMute() });
-            if (body.action === 'master-mute') return sendJson(res, 200, { ok: true, data: await bridge.toggleMasterMute() });
-            return sendJson(res, 400, { ok: false, error: 'Unknown audio action' });
+            let actionRes;
+            if (body.action === 'master-volume') actionRes = await bridge.setMasterVolume(body.volume);
+            else if (body.action === 'session') actionRes = await bridge.setSessionVolume(body.id, body.volume, body.muted);
+            else if (body.action === 'mic-mute') actionRes = await bridge.toggleMicMute();
+            else if (body.action === 'master-mute') actionRes = await bridge.toggleMasterMute();
+            else return sendJson(res, 400, { ok: false, error: 'Unknown audio action' });
+            const audioState = await bridge.getAudioState().catch(() => null);
+            if (audioState) broadcast({ type: 'audio', data: audioState });
+            return sendJson(res, 200, { ok: true, data: { ...actionRes, ...(audioState ? { audio: audioState } : {}) } });
           }
 
           case 'POST /api/media': {
@@ -916,6 +1018,8 @@ export async function createXeneonServer(opts = {}) {
             Object.assign(uiState, sanitizeUiStatePatch(body));
             if ('screensaver' in body) uiState.screensaver = sanitizeScreensaver({ ...uiState.screensaver, ...body.screensaver });
             if ('autoCycleSec' in body) uiState.autoCycleSec = sanitizeAutoCycle(body.autoCycleSec);
+            if ('circadian' in body) uiState.circadian = sanitizeCircadian({ ...uiState.circadian, ...body.circadian });
+            if ('performance' in body) uiState.performance = sanitizePerformance({ ...uiState.performance, ...body.performance });
             persist();
             broadcast({ type: 'uiState', data: publicUiState() });
             return sendJson(res, 200, { ok: true, data: publicUiState() });
@@ -927,6 +1031,120 @@ export async function createXeneonServer(opts = {}) {
           case 'POST /api/settings': {
             const body = await readBody(req);
             return sendJson(res, 200, { ok: true, data: await applySettings(body) });
+          }
+
+          case 'GET /api/circadian':
+            return sendJson(res, 200, { ok: true, data: circadianStatus() });
+
+          case 'POST /api/circadian': {
+            const body = await readBody(req);
+            uiState.circadian = sanitizeCircadian({ ...uiState.circadian, ...body });
+            persist();
+            let result = { applied: false, reason: 'disabled' };
+            if (body.applyNow || uiState.circadian.enabled) {
+              result = await circadian.applyIfDue({
+                config: uiState.circadian,
+                sunriseIso: uiState.weatherCache?.sunrise || null,
+                sunsetIso: uiState.weatherCache?.sunset || null,
+                hw,
+                force: Boolean(body.applyNow),
+                skip: !body.applyNow && (gameLeanActive || hw._manualBlank || hw._idleState !== 'active'),
+              });
+              if (result.applied) broadcast({ type: 'hardware', data: await hw.getStatus() });
+            }
+            broadcast({ type: 'uiState', data: publicUiState() });
+            return sendJson(res, 200, { ok: true, data: { ...circadianStatus(), result } });
+          }
+
+          case 'GET /api/diagnostics': {
+            const mem = process.memoryUsage();
+            const touch = await bridge.getTouchDiagnostics().catch((e) => ({ error: e.message }));
+            return sendJson(res, 200, {
+              ok: true,
+              data: {
+                app: {
+                  name: 'Edge Studio',
+                  version: PKG.version,
+                  uptimeSec: Math.round(process.uptime()),
+                  node: process.version,
+                  platform: process.platform,
+                  dataDir,
+                },
+                memory: {
+                  rssMb: Number((mem.rss / 1048576).toFixed(1)),
+                  heapUsedMb: Number((mem.heapUsed / 1048576).toFixed(1)),
+                  heapTotalMb: Number((mem.heapTotal / 1048576).toFixed(1)),
+                },
+                wsClients: ws?.clients?.size || 0,
+                performance: perfPayload(),
+                daemon: typeof bridge.diagnostics === 'function' ? bridge.diagnostics() : { mode: bridge.mode },
+                hardware: {
+                  cacheFresh: typeof hw._isReadableCacheFresh === 'function' ? hw._isReadableCacheFresh() : false,
+                  cacheAgeMs: hw._readableCacheAt ? Math.max(0, Date.now() - hw._readableCacheAt) : null,
+                  idleState: hw._idleState,
+                  manualBlank: hw._manualBlank,
+                },
+                touch,
+                integrations: integrationStatus(),
+                circadian: circadianStatus(),
+              },
+            });
+          }
+
+          case 'GET /api/backup': {
+            const bundle = createBackupBundle({
+              version: PKG.version,
+              uiState,
+              presets,
+              macros,
+              schedule: scheduler,
+              deskApps,
+              health,
+            });
+            res.writeHead(200, {
+              ...SECURITY_HEADERS,
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Disposition': 'attachment; filename="edge-studio-backup.json"',
+              'Cache-Control': 'no-store',
+            });
+            res.end(JSON.stringify(bundle, null, 2));
+            return;
+          }
+
+          case 'POST /api/backup/restore': {
+            const body = await readBody(req, 4 * 1024 * 1024);
+            const prevPing = JSON.stringify(uiState.integrations.pingTargets || []);
+            const prevObs = JSON.stringify([integ().obsEnabled, integ().obsHost, integ().obsPort]);
+            const restored = validateAndApplyBackup(body, {
+              uiState,
+              sanitizeUiStatePatch,
+              sanitizeScreensaver,
+              sanitizeAutoCycle,
+              sanitizeCircadian,
+              sanitizePerformance,
+              sanitizePingTargets,
+              presets,
+              macros,
+              scheduler,
+              deskApps,
+              health,
+              hw,
+            });
+            persist();
+            if (JSON.stringify(uiState.integrations.pingTargets || []) !== prevPing) {
+              netProbe.setTargets(uiState.integrations.pingTargets);
+            }
+            if (JSON.stringify([integ().obsEnabled, integ().obsHost, integ().obsPort]) !== prevObs) {
+              obs.configure({ host: integ().obsHost, port: integ().obsPort, password: integ().obsPassword, enabled: integ().obsEnabled });
+            }
+            broadcast({ type: 'snapshot', data: await buildSnapshot() });
+            return sendJson(res, 200, { ok: true, data: { restored } });
+          }
+
+          case 'POST /api/system/power-state': {
+            const body = await readBody(req);
+            systemSuspended = Boolean(body.suspended);
+            return sendJson(res, 200, { ok: true, data: { suspended: systemSuspended, effectivePollMs: effectivePollMs() } });
           }
 
           case 'GET /api/autostart':
@@ -1120,16 +1338,33 @@ export async function createXeneonServer(opts = {}) {
           : pathname.replace(/^\/+/, '');
       const full = path.resolve(RENDERER_DIR, rel);
       if (!full.startsWith(RENDERER_DIR + path.sep)) return sendJson(res, 403, { ok: false, error: 'Forbidden' });
-      if (!fs.existsSync(full) || fs.statSync(full).isDirectory()) return sendJson(res, 404, { ok: false, error: 'Not found' });
+      let stat;
+      try {
+        stat = fs.statSync(full);
+      } catch {
+        return sendJson(res, 404, { ok: false, error: 'Not found' });
+      }
+      if (stat.isDirectory()) return sendJson(res, 404, { ok: false, error: 'Not found' });
       const ext = path.extname(full).toLowerCase();
-      const headers = {
-        'Content-Type': MIME[ext] || 'application/octet-stream',
-        'Cache-Control': 'no-store',
-        ...(ext === '.html' ? {
+      if (ext === '.html') {
+        sendFile(res, full, {
+          'Content-Type': MIME[ext] || 'application/octet-stream',
+          'Cache-Control': 'no-store',
           'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-src 'self'; object-src 'none'; base-uri 'none'",
-        } : {}),
-      };
-      sendFile(res, full, headers);
+        });
+        return;
+      }
+      const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { ...SECURITY_HEADERS, ETag: etag, 'Cache-Control': 'no-cache' });
+        res.end();
+        return;
+      }
+      sendFile(res, full, {
+        'Content-Type': MIME[ext] || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
+        ETag: etag,
+      });
     } catch (err) {
       const status = err.code === 'SAFETY_REFUSED' || String(err.name) === 'SafetyRefusedError' ? 400
         : Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode
@@ -1171,13 +1406,14 @@ export async function createXeneonServer(opts = {}) {
   let pollTimer = null;
   const schedulePoll = () => {
     if (pollStopped) return;
-    pollTimer = setTimeout(runPoll, pollIntervalMs);
+    pollTimer = setTimeout(runPoll, effectivePollMs());
     pollTimer.unref?.();
   };
   async function runPoll() {
     if (pollStopped) return;
     try {
       latestTelemetry = mergeNetwork(await bridge.collectTelemetry());
+      gameLeanActive = isGameExe(latestTelemetry.foregroundExe);
       const scored = health.ingest(latestTelemetry);
       sonora.updateFromTelemetry(latestTelemetry);
       if (presets.autoSwitchEnabled && latestTelemetry.foregroundExe) {
@@ -1190,6 +1426,7 @@ export async function createXeneonServer(opts = {}) {
           telemetry: latestTelemetry,
           health: { score: scored.score, grade: scored.grade, subScores: scored.subScores, alerts: scored.alerts, peaks: health.peaks },
           sonora: sonora.getStatus(),
+          performance: perfPayload(),
         },
       });
     } catch {
@@ -1200,7 +1437,7 @@ export async function createXeneonServer(opts = {}) {
   }
   schedulePoll();
 
-  // Background refreshers (network latency, weather, calendar, Home Assistant, schedule)
+  // Background refreshers (network latency, weather, calendar, Home Assistant, circadian, schedule)
   const timers = [];
   if (enableBackgroundJobs) {
     const every = (ms, fn) => {
@@ -1217,11 +1454,24 @@ export async function createXeneonServer(opts = {}) {
     refreshHomeAssistant().catch(() => {});
     every(10000, refreshHomeAssistant);
     deskApps.refreshFeeds().catch(() => {});
-    every(15 * 60 * 1000, () => deskApps.refreshFeeds());
+    every(15 * 60 * 1000, async () => {
+      await deskApps.refreshFeeds();
+      broadcast({ type: 'desk', data: deskApps.getSnapshot() });
+    });
     deskApps.refreshMarkets().catch(() => {});
     every(5 * 60 * 1000, async () => {
       await deskApps.refreshMarkets();
       broadcast({ type: 'desk', data: deskApps.getSnapshot() });
+    });
+    every(3 * 60 * 1000, async () => {
+      const res = await circadian.applyIfDue({
+        config: uiState.circadian,
+        sunriseIso: uiState.weatherCache?.sunrise || null,
+        sunsetIso: uiState.weatherCache?.sunset || null,
+        hw,
+        skip: gameLeanActive || hw._manualBlank || hw._idleState !== 'active',
+      });
+      if (res.applied) broadcast({ type: 'hardware', data: await hw.getStatus() });
     });
     scheduler.start();
     if (integ().obsEnabled) obs.configure({ enabled: true });
@@ -1264,7 +1514,11 @@ export async function createXeneonServer(opts = {}) {
     httpServer,
     ws,
     dataDir,
-    services: { bridge, hw, sonora, presets, health, obs, macros, customWidgets, netProbe, scheduler, autostart, deskApps, photos },
+    setSystemSuspended(suspended) {
+      systemSuspended = Boolean(suspended);
+      return { suspended: systemSuspended, effectivePollMs: effectivePollMs() };
+    },
+    services: { bridge, hw, sonora, presets, health, obs, macros, customWidgets, netProbe, scheduler, autostart, deskApps, photos, circadian },
     async close() {
       await stopAll();
       await new Promise((resolve) => httpServer.close(resolve));

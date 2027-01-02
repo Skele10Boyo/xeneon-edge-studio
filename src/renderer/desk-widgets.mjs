@@ -1260,6 +1260,13 @@ function drawBreaker(canvas, hooks) {
   }
 }
 
+export function deskNeedsAnim() {
+  return Boolean(
+    (local.swRunning && document.querySelector('[data-sw-readout]'))
+    || document.querySelector('[data-analog-clock], [data-ambient-canvas], [data-breaker-canvas]')
+  );
+}
+
 export function drawDeskCanvases(nowSec, hooks) {
   if (local.swRunning) {
     const swTxt = fmtStopwatch(local.swAccumMs + (Date.now() - local.swStartedAt));

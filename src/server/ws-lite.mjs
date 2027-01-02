@@ -162,6 +162,7 @@ export function attachWsServer(httpServer, { path = '/ws', onConnection, verify 
   return {
     clients,
     broadcast(obj) {
+      if (!clients.size) return;
       const text = JSON.stringify(obj);
       for (const c of clients) c.sendText(text);
     },

@@ -62,6 +62,12 @@ export class HardwareController extends EventEmitter {
     // Single-writer promise queue prevents interleaved HID/DDC I/O
     this._queue = Promise.resolve();
     this._lastKeyAt = 0;
+    this.statusCacheTtlMs = opts.statusCacheTtlMs ?? 2000;
+    this.ddcSpacingMs = opts.ddcSpacingMs ?? 35;
+    this._readableCache = null;
+    this._readableCacheAt = 0;
+    this._cachedFirmware = null;
+    this._lastProbe = null;
 
     this.remembered = Object.fromEntries(MENU_ONLY_SETTINGS.map((s) => [s.name, s.defaultValue]));
     this._loadRemembered();
@@ -106,24 +112,44 @@ export class HardwareController extends EventEmitter {
     return run;
   }
 
+  _cloneReadable(r) {
+    if (!r) return null;
+    return { ...r, storedUserGains: r.storedUserGains ? { ...r.storedUserGains } : undefined };
+  }
+
+  _isReadableCacheFresh() {
+    return Boolean(this._readableCache && (Date.now() - this._readableCacheAt) < this.statusCacheTtlMs);
+  }
+
+  _invalidateReadableCache() {
+    this._readableCache = null;
+    this._readableCacheAt = 0;
+  }
+
   async _readAllReadableUnsafe() {
     const paramsReply = await this.bridge.transactHid(buildHidReadFrame(HID_CONSTANTS.CMD_READ_PARAMS));
     const hidParams = parseHidParamsReply(paramsReply);
-    const [backlightVcp, contrastVcp, sharpnessVcp, presetVcp, langVcp, powerVcp, uRed, uGreen, uBlue] =
-      await Promise.all([
-        this.bridge.readVcp(VCP_CODES.BACKLIGHT),
-        this.bridge.readVcp(VCP_CODES.CONTRAST),
-        this.bridge.readVcp(VCP_CODES.SHARPNESS),
-        this.bridge.readVcp(VCP_CODES.COLOR_PRESET),
-        this.bridge.readVcp(VCP_CODES.OSD_LANGUAGE),
-        this.bridge.readVcp(VCP_CODES.POWER_MODE),
-        this.bridge.readVcp(VCP_CODES.USER_GAIN_RED),
-        this.bridge.readVcp(VCP_CODES.USER_GAIN_GREEN),
-        this.bridge.readVcp(VCP_CODES.USER_GAIN_BLUE),
-      ]);
+    const spacing = this.bridge?.mode === 'win32-native' ? this.ddcSpacingMs : 0;
+    const vcpCodes = [
+      VCP_CODES.BACKLIGHT,
+      VCP_CODES.CONTRAST,
+      VCP_CODES.SHARPNESS,
+      VCP_CODES.COLOR_PRESET,
+      VCP_CODES.OSD_LANGUAGE,
+      VCP_CODES.POWER_MODE,
+      VCP_CODES.USER_GAIN_RED,
+      VCP_CODES.USER_GAIN_GREEN,
+      VCP_CODES.USER_GAIN_BLUE,
+    ];
+    const replies = [];
+    for (let i = 0; i < vcpCodes.length; i += 1) {
+      if (i > 0 && spacing > 0) await sleep(spacing);
+      replies.push(await this.bridge.readVcp(vcpCodes[i]));
+    }
+    const [backlightVcp, contrastVcp, sharpnessVcp, presetVcp, langVcp, powerVcp, uRed, uGreen, uBlue] = replies;
 
     const presetRaw = presetVcp.current;
-    return {
+    const snapshot = {
       backlight: backlightVcp.current,
       contrast: contrastVcp.current,
       brightness: hidParams.brightness,
@@ -141,6 +167,9 @@ export class HardwareController extends EventEmitter {
       estimatedKelvin: estimateKelvinFromRgb(hidParams),
       storedUserGains: { red: uRed.current, green: uGreen.current, blue: uBlue.current },
     };
+    this._readableCache = snapshot;
+    this._readableCacheAt = Date.now();
+    return this._cloneReadable(snapshot);
   }
 
   async _sendOsdKeyUnsafe(key) {
@@ -157,16 +186,36 @@ export class HardwareController extends EventEmitter {
     }
   }
 
-  async getStatus() {
+  async getStatus({ force = false } = {}) {
     return this._enqueue(async () => {
-      const probe = await this.bridge.probe();
-      let firmware = HID_CONSTANTS.DEFAULT_FIRMWARE;
-      let angle = this.lastAngle;
-      try {
-        firmware = parseHidFirmwareReply(await this.bridge.transactHid(buildHidReadFrame(HID_CONSTANTS.CMD_READ_FIRMWARE)));
-      } catch {
-        firmware = 'unknown';
+      if (!force && this._lastProbe && this._isReadableCacheFresh()) {
+        return {
+          probe: this._lastProbe,
+          firmware: this._cachedFirmware || HID_CONSTANTS.DEFAULT_FIRMWARE,
+          angle: this.lastAngle,
+          readable: this._cloneReadable(this._readableCache),
+          menuOnly: { ...this.remembered },
+          osd: this.osd.where(),
+          idlePolicy: { ...this.idlePolicy },
+          idleState: this._idleState,
+          autoRotateEnabled: this.autoRotateEnabled,
+          timestamp: Date.now(),
+          cached: true,
+        };
       }
+      const probe = await this.bridge.probe();
+      this._lastProbe = probe;
+      let firmware = this._cachedFirmware || HID_CONSTANTS.DEFAULT_FIRMWARE;
+      if (force || !this._cachedFirmware || !probe?.hidConnected) {
+        try {
+          firmware = parseHidFirmwareReply(await this.bridge.transactHid(buildHidReadFrame(HID_CONSTANTS.CMD_READ_FIRMWARE)));
+          if (probe?.hidConnected) this._cachedFirmware = firmware;
+        } catch {
+          firmware = probe?.hidConnected ? (this._cachedFirmware || 'unknown') : 'unknown';
+          if (!probe?.hidConnected) this._cachedFirmware = null;
+        }
+      }
+      let angle = this.lastAngle;
       try {
         angle = parseHidAngleReply(await this.bridge.transactHid(buildHidReadFrame(HID_CONSTANTS.CMD_READ_ANGLE)));
         this.lastAngle = angle;
@@ -215,10 +264,17 @@ export class HardwareController extends EventEmitter {
     const def = READABLE_SETTINGS[name];
     let promotedToUserPreset = false;
     if (def.requiresUserPreset) {
-      const currentPreset = await this.bridge.readVcp(VCP_CODES.COLOR_PRESET);
-      if (currentPreset.current !== COLOR_PRESETS.user) {
+      const currentPresetRaw = this._isReadableCacheFresh()
+        ? this._readableCache.presetRaw
+        : (await this.bridge.readVcp(VCP_CODES.COLOR_PRESET)).current;
+      if (currentPresetRaw !== COLOR_PRESETS.user) {
         await this.bridge.writeVcp(VCP_CODES.COLOR_PRESET, COLOR_PRESETS.user);
         promotedToUserPreset = true;
+        if (this._readableCache) {
+          this._readableCache.presetRaw = COLOR_PRESETS.user;
+          this._readableCache.preset = formatSymbolic(READABLE_SETTINGS.preset.names, COLOR_PRESETS.user);
+          this._readableCache.presetLabel = COLOR_PRESET_LABELS[COLOR_PRESETS.user] || 'User';
+        }
       }
     }
 
@@ -243,8 +299,34 @@ export class HardwareController extends EventEmitter {
       await this.bridge.transactHid(buildHidWriteFrame(HID_CONSTANTS.GROUP_GAIN, def.hidGain, numeric));
     }
 
-    // Verify readback
-    const after = await this._readAllReadableUnsafe();
+    // Targeted single-channel readback avoids full 9-VCP I2C sweeps on every slider tick
+    let after;
+    if (promotedToUserPreset || !this._readableCache) {
+      after = await this._readAllReadableUnsafe();
+    } else if (def.writeChannel === 'ddc') {
+      const vcp = await this.bridge.readVcp(def.vcpCode);
+      if (def.symbolic) {
+        this._readableCache[`${name}Raw`] = vcp.current;
+        this._readableCache[name] = formatSymbolic(def.names, vcp.current);
+        if (name === 'preset') {
+          this._readableCache.presetLabel = COLOR_PRESET_LABELS[vcp.current] || `0x${vcp.current.toString(16)}`;
+        }
+      } else {
+        this._readableCache[name] = vcp.current;
+      }
+      this._readableCacheAt = Date.now();
+      after = this._readableCache;
+    } else {
+      const hidParams = parseHidParamsReply(await this.bridge.transactHid(buildHidReadFrame(HID_CONSTANTS.CMD_READ_PARAMS)));
+      this._readableCache.brightness = hidParams.brightness;
+      this._readableCache.red = hidParams.red;
+      this._readableCache.green = hidParams.green;
+      this._readableCache.blue = hidParams.blue;
+      this._readableCache.estimatedKelvin = estimateKelvinFromRgb(hidParams);
+      this._readableCacheAt = Date.now();
+      after = this._readableCache;
+    }
+
     const readbackRaw = def.symbolic ? after[`${name}Raw`] : after[name];
     const verified = readbackRaw === numeric;
     return {
@@ -333,16 +415,35 @@ export class HardwareController extends EventEmitter {
       }
       const clampedK = Math.round(Math.max(MIN_KELVIN, Math.min(MAX_KELVIN, rawK)));
       const gains = kelvinToRgbGains(clampedK, maxGain);
-      const currentPreset = await this.bridge.readVcp(VCP_CODES.COLOR_PRESET);
+      const currentPresetRaw = this._isReadableCacheFresh()
+        ? this._readableCache.presetRaw
+        : (await this.bridge.readVcp(VCP_CODES.COLOR_PRESET)).current;
       let promotedToUserPreset = false;
-      if (currentPreset.current !== COLOR_PRESETS.user) {
+      if (currentPresetRaw !== COLOR_PRESETS.user) {
         await this.bridge.writeVcp(VCP_CODES.COLOR_PRESET, COLOR_PRESETS.user);
         promotedToUserPreset = true;
+        if (this._readableCache) {
+          this._readableCache.presetRaw = COLOR_PRESETS.user;
+          this._readableCache.preset = formatSymbolic(READABLE_SETTINGS.preset.names, COLOR_PRESETS.user);
+          this._readableCache.presetLabel = COLOR_PRESET_LABELS[COLOR_PRESETS.user] || 'User';
+        }
       }
       await this.bridge.transactHid(buildHidWriteFrame(HID_CONSTANTS.GROUP_GAIN, HID_CONSTANTS.GAIN_RED, gains.red));
       await this.bridge.transactHid(buildHidWriteFrame(HID_CONSTANTS.GROUP_GAIN, HID_CONSTANTS.GAIN_GREEN, gains.green));
       await this.bridge.transactHid(buildHidWriteFrame(HID_CONSTANTS.GROUP_GAIN, HID_CONSTANTS.GAIN_BLUE, gains.blue));
-      const after = await this._readAllReadableUnsafe();
+      let after;
+      if (promotedToUserPreset || !this._readableCache) {
+        after = await this._readAllReadableUnsafe();
+      } else {
+        const hidParams = parseHidParamsReply(await this.bridge.transactHid(buildHidReadFrame(HID_CONSTANTS.CMD_READ_PARAMS)));
+        this._readableCache.brightness = hidParams.brightness;
+        this._readableCache.red = hidParams.red;
+        this._readableCache.green = hidParams.green;
+        this._readableCache.blue = hidParams.blue;
+        this._readableCache.estimatedKelvin = estimateKelvinFromRgb(hidParams);
+        this._readableCacheAt = Date.now();
+        after = this._readableCache;
+      }
       const verified = after.red === gains.red && after.green === gains.green && after.blue === gains.blue;
       const result = {
         kelvin: clampedK,
@@ -403,6 +504,11 @@ export class HardwareController extends EventEmitter {
       await this.bridge.writeVcp(VCP_CODES.POWER_MODE, code);
       this._idleState = 'blanked';
       this._manualBlank = true;
+      if (this._readableCache) {
+        this._readableCache.powerModeRaw = code;
+        this._readableCache.powerMode = formatSymbolic(POWER_MODES, code);
+        this._readableCacheAt = Date.now();
+      }
       this.emit('change', { setting: 'powerMode', value: mode });
       return { ok: true, powerMode: mode, code };
     });
@@ -413,8 +519,30 @@ export class HardwareController extends EventEmitter {
       await this.bridge.writeVcp(VCP_CODES.POWER_MODE, POWER_MODES.on);
       this._idleState = 'active';
       this._manualBlank = false;
+      if (this._readableCache) {
+        this._readableCache.powerModeRaw = POWER_MODES.on;
+        this._readableCache.powerMode = 'on';
+        this._readableCacheAt = Date.now();
+      }
       this.emit('change', { setting: 'powerMode', value: 'on' });
       return { ok: true, powerMode: 'on', code: POWER_MODES.on };
+    });
+  }
+
+  async setRotation(degrees) {
+    const deg = Number(degrees);
+    if (![0, 90, 180, 270].includes(deg)) {
+      throw new SafetyRefusedError(`Rotation must be 0, 90, 180, or 270, got ${degrees}`, 'INVALID_VALUE');
+    }
+    return this._enqueue(async () => {
+      const res = await this.bridge.setDisplayRotation(deg);
+      const ok = res?.ok !== false;
+      if (ok && (deg === 0 || deg === 180)) {
+        this.remembered.rotate = String(deg);
+        this._saveRemembered();
+      }
+      this.emit('change', { setting: 'rotation', value: deg, ok });
+      return { ...res, ok, degrees: deg };
     });
   }
 
@@ -423,6 +551,7 @@ export class HardwareController extends EventEmitter {
       const dcr = opts.dcr ?? (this.remembered.dcr === 'on');
       await this._sendOsdSequenceUnsafe(OPEN_KEYS);
       this.osd.recordOpen(dcr);
+      this._invalidateReadableCache();
       return { ok: true, keysSent: [...OPEN_KEYS], where: this.osd.where() };
     });
   }
@@ -431,6 +560,7 @@ export class HardwareController extends EventEmitter {
     return this._enqueue(async () => {
       await this._sendOsdSequenceUnsafe(CLOSE_KEYS);
       this.osd.recordClose();
+      this._invalidateReadableCache();
       return { ok: true, keysSent: [...CLOSE_KEYS], where: this.osd.where() };
     });
   }
@@ -443,6 +573,7 @@ export class HardwareController extends EventEmitter {
         await this._sendOsdKeyUnsafe(key);
         this.osd.recordKey(key);
       }
+      this._invalidateReadableCache();
       return { ok: true, key, repeat, where: this.osd.where() };
     });
   }
@@ -486,6 +617,11 @@ export class HardwareController extends EventEmitter {
           }
           await this.bridge.writeVcp(VCP_CODES.POWER_MODE, POWER_MODES.standby);
           this._idleState = 'blanked';
+          if (this._readableCache) {
+            this._readableCache.powerModeRaw = POWER_MODES.standby;
+            this._readableCache.powerMode = 'standby';
+            this._readableCacheAt = Date.now();
+          }
         });
         return { action: 'blanked', state: this._idleState };
       }
@@ -499,6 +635,10 @@ export class HardwareController extends EventEmitter {
           this._savedBacklight = bl.current;
           await this.bridge.writeVcp(VCP_CODES.BACKLIGHT, p.dimBacklight);
           this._idleState = 'dimmed';
+          if (this._readableCache) {
+            this._readableCache.backlight = p.dimBacklight;
+            this._readableCacheAt = Date.now();
+          }
         });
         return { action: 'dimmed', state: this._idleState };
       }
@@ -514,6 +654,12 @@ export class HardwareController extends EventEmitter {
         }
         if (restore != null) {
           await this.bridge.writeVcp(VCP_CODES.BACKLIGHT, restore);
+        }
+        if (this._readableCache) {
+          this._readableCache.powerModeRaw = POWER_MODES.on;
+          this._readableCache.powerMode = 'on';
+          if (restore != null) this._readableCache.backlight = restore;
+          this._readableCacheAt = Date.now();
         }
         this._savedBacklight = null;
         this._idleState = 'active';

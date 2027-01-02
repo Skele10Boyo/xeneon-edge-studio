@@ -1,26 +1,36 @@
 import { drawSparkline, drawRadialGauge, drawPassiveAudioViz } from './charts.mjs';
 import { DEFAULT_GRID_PAGES, WIDGET_CATALOG, WIDGET_CATEGORIES, THEMES } from './widgets.mjs';
-import { renderDeskWidget, bindDeskHandlers, tickDeskWidgets, drawDeskCanvases, DESK_SYNC_WIDGETS } from './desk-widgets.mjs';
+import { renderDeskWidget, bindDeskHandlers, tickDeskWidgets, drawDeskCanvases, deskNeedsAnim, DESK_SYNC_WIDGETS } from './desk-widgets.mjs';
 import { AMBIENT_SCENES, ambientArt } from './ambient-art.mjs';
-import { esc, num, fmtTime, tileHdr, emptyState, toast, api, run, safeHex, refreshThemeColors, themeColors, downloadBlob, confirmTap } from './ui-common.mjs';
-import { renderExtraWidget, bindExtraHandlers, tickExtraWidgets, drawExtraCanvases, drawExtraStatic, EXTRA_SYNC_WIDGETS } from './extra-widgets.mjs';
+import { esc, num, fmtTime, tileHdr, emptyState, toast, api, run, safeHex, refreshThemeColors, themeColors, downloadBlob, confirmTap, throttleAsync } from './ui-common.mjs';
+import { renderExtraWidget, bindExtraHandlers, tickExtraWidgets, drawExtraCanvases, drawExtraStatic, extraNeedsAnim, EXTRA_SYNC_WIDGETS } from './extra-widgets.mjs';
 
 /** Control Center embeds the dashboard as a live preview (`/cockpit?preview=1`): no screensaver, no reminders, slow animation. */
 const PREVIEW = new URLSearchParams(location.search).has('preview');
 if (PREVIEW) document.documentElement.classList.add('preview');
 
 const TELEMETRY_WIDGETS = new Set([
-  'cpu-matrix', 'gpu-radar', 'health-score', 'smart-storage',
+  'cpu-matrix', 'gpu-radar', 'thermals-fans', 'health-score', 'smart-storage',
   'network-quality', 'process-watchdog', 'now-playing', 'sonora-mixer',
 ]);
 const SYNCED_DATA_WIDGETS = new Set([...DESK_SYNC_WIDGETS, ...EXTRA_SYNC_WIDGETS]);
 /** Widgets that only display server data, so a background refresh can safely redraw them. */
 const SOFT_REFRESH_WIDGETS = new Set([
   ...TELEMETRY_WIDGETS, ...SYNCED_DATA_WIDGETS,
-  'world-weather', 'smart-home', 'obs-controller', 'display-controls', 'macro-deck',
+  'world-weather', 'smart-home', 'obs-controller', 'display-controls', 'macro-deck', 'win-quick-controls',
 ]);
 /** Widget ids renamed in earlier versions → current id (keeps old saved layouts working). */
 const LEGACY_WIDGET_IDS = { 'display-unlocker': 'display-controls' };
+const POLL_CYCLE = ['fast', 'balanced', 'lean', 'eco'];
+const POLL_LABELS = { fast: 'Fast 1s', balanced: 'Balanced 1.5s', lean: 'Lean 3s', eco: 'Eco 5s' };
+const formatSensorSource = (src) => {
+  const s = String(src || '').toLowerCase();
+  if (s.includes('libre') || s === 'lhm') return 'LHM';
+  if (s.includes('open') || s === 'ohm') return 'OHM';
+  if (s.includes('nvml') || s.includes('nvidia')) return 'NVML';
+  if (s === 'virtual') return 'Demo';
+  return src ? String(src).slice(0, 12) : 'Host';
+};
 
 const state = {
   snapshot: null,
@@ -102,6 +112,7 @@ function goToPage(target) {
   renderRail();
   renderHeaderMeta();
   renderGrid();
+  ensureAnimLoop();
   const grid = document.getElementById('stripGrid');
   grid.classList.remove('page-enter-left', 'page-enter-right');
   void grid.offsetWidth; // restart the animation
@@ -195,40 +206,99 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
     case 'cpu-matrix': {
       const cores = (t.cpu?.perCore || []).slice(0, 16);
       return `
-        ${tileHdr('CPU & Memory', `${num(t.cpu?.freqGhz, 1)} GHz · ${t.cpu?.tempC == null ? 'temp —' : `${Math.round(t.cpu.tempC)}°C`}`)}
+        ${tileHdr('CPU & Memory', `<span data-bind="cpu-meta">${num(t.cpu?.freqGhz, 1)} GHz · ${t.cpu?.tempC == null ? 'temp —' : `${Math.round(t.cpu.tempC)}°C`}</span>`)}
         <div class="tile-body">
-          <div class="kv-row"><span class="big-num">${Math.round(t.cpu?.loadPct ?? 0)}%</span><span class="sub-num">${num(t.cpu?.cores ?? 0)} threads · RAM ${Math.round(t.memory?.usedPct ?? 0)}%</span></div>
+          <div class="kv-row"><span class="big-num" data-bind="cpu-load">${Math.round(t.cpu?.loadPct ?? 0)}%</span><span class="sub-num" data-bind="cpu-sub">${num(t.cpu?.cores ?? 0)} threads · RAM ${Math.round(t.memory?.usedPct ?? 0)}%</span></div>
           <canvas class="spark-canvas" data-spark="cpu"></canvas>
-          ${cores.length ? `<div class="core-bars">${cores.map((c) => `<div class="core-bar" title="${Math.round(c)}%"><i style="height:${Math.min(100, Math.max(0, c))}%"></i></div>`).join('')}</div>` : ''}
+          ${cores.length ? `<div class="core-bars" data-core-bars="${cores.length}">${cores.map((c) => `<div class="core-bar" title="${Math.round(c)}%"><i style="height:${Math.min(100, Math.max(0, c))}%"></i></div>`).join('')}</div>` : ''}
         </div>`;
     }
 
     case 'gpu-radar':
       if (!gpu) {
-        return `${tileHdr('GPU')}<div class="tile-body">${emptyState('No GPU sensor found. NVIDIA cards work out of the box; for AMD/Intel, run <b>LibreHardwareMonitor</b> in the background.')}</div>`;
+        return `${tileHdr('GPU')}<div class="tile-body" data-gpu-empty="1">${emptyState('No GPU sensor found. NVIDIA cards work out of the box; for AMD/Intel, run <b>LibreHardwareMonitor</b> in the background.')}</div>`;
       }
       return `
-        ${tileHdr('GPU', `${gpu.powerW == null ? '' : `${Math.round(gpu.powerW)} W · `}${gpu.tempC == null ? 'temp —' : `${Math.round(gpu.tempC)}°C`}`)}
-        <div class="tile-body">
-          <div class="kv-row"><span class="big-num">${Math.round(gpu.loadPct ?? 0)}%</span><span class="sub-num">${gpu.vramTotalMb ? `VRAM ${(gpu.vramUsedMb / 1024).toFixed(1)}/${(gpu.vramTotalMb / 1024).toFixed(0)} GB` : ''}</span></div>
+        ${tileHdr('GPU', `<span data-bind="gpu-meta">${gpu.powerW == null ? '' : `${Math.round(gpu.powerW)} W · `}${gpu.tempC == null ? 'temp —' : `${Math.round(gpu.tempC)}°C`}</span>`)}
+        <div class="tile-body" data-gpu-live="1">
+          <div class="kv-row"><span class="big-num" data-bind="gpu-load">${Math.round(gpu.loadPct ?? 0)}%</span><span class="sub-num" data-bind="gpu-vram">${gpu.vramTotalMb ? `VRAM ${(gpu.vramUsedMb / 1024).toFixed(1)}/${(gpu.vramTotalMb / 1024).toFixed(0)} GB` : ''}</span></div>
           <canvas class="spark-canvas" data-spark="gpu"></canvas>
-          <div class="kv-row"><span class="sub-num">${esc(gpu.name)}</span><span class="tile-meta">${gpu.fanPct == null ? '' : `Fan ${num(gpu.fanPct)}%`}</span></div>
+          <div class="kv-row"><span class="sub-num" data-bind="gpu-name">${esc(gpu.name)}</span><span class="tile-meta" data-bind="gpu-fan">${gpu.fanPct == null ? '' : `Fan ${num(gpu.fanPct)}%`}</span></div>
         </div>`;
+
+    case 'thermals-fans': {
+      const peaks = h.peaks || {};
+      const cpuT = t.cpu?.tempC;
+      const gpuT = gpu?.tempC;
+      const fans = Array.isArray(t.fans) && t.fans.length
+        ? t.fans.slice(0, 6)
+        : (gpu?.fanPct != null ? [{ name: 'GPU', pct: gpu.fanPct }] : []);
+      const thCls = (v) => (v == null ? '' : v >= 85 ? 'hot' : v >= 75 ? 'warm' : '');
+      const srcLbl = formatSensorSource(t.sensorSource);
+      return `
+        ${tileHdr('Thermals & Fans', `<span data-bind="th-src">${esc(srcLbl)}</span> <button class="btn btn-xs" data-action="reset-peaks">Reset peaks</button>`)}
+        <div class="tile-body">
+          <div class="thermal-grid">
+            <div class="thermal-card ${thCls(cpuT)}" data-th-card="cpu">
+              <span class="t-lbl">CPU Temp</span>
+              <span class="t-val" style="color:#f59e0b" data-bind="th-cpu">${cpuT == null ? '—' : `${Math.round(cpuT)}°C`}</span>
+              <span class="t-peak" data-bind="th-cpu-peak">Peak ${peaks.cpuTempC ? `${Math.round(peaks.cpuTempC)}°C` : '—'}</span>
+            </div>
+            <div class="thermal-card ${thCls(gpuT)}" data-th-card="gpu">
+              <span class="t-lbl">GPU Temp</span>
+              <span class="t-val" style="color:#38bdf8" data-bind="th-gpu">${gpuT == null ? '—' : `${Math.round(gpuT)}°C`}</span>
+              <span class="t-peak" data-bind="th-gpu-peak">Peak ${peaks.gpuTempC ? `${Math.round(peaks.gpuTempC)}°C` : '—'}</span>
+            </div>
+          </div>
+          <canvas class="spark-canvas" data-spark="thermals"></canvas>
+          <div class="fan-chips" data-fan-count="${fans.length}">${fans.length ? fans.map((f) => `<span class="fan-chip"><span>${esc(String(f.name || 'Fan').slice(0, 12))}</span><strong>${f.rpm != null ? `${Math.round(f.rpm)} RPM` : `${Math.round(f.pct ?? 0)}%`}</strong></span>`).join('') : '<span class="sub-num" style="font-size:11px;">No fan RPM sensors reported.</span>'}</div>
+          <div class="kv-row sub-num" style="margin-top:auto;font-size:11px;" data-bind="th-peaks"><span>Max power ${peaks.maxPowerW ? `${Math.round(peaks.maxPowerW)}W` : '—'}</span><span>RAM ${peaks.ramUsedPct ? `${Math.round(peaks.ramUsedPct)}%` : '—'}</span><span>Ping ${peaks.maxPingMs ? `${Math.round(peaks.maxPingMs)}ms` : '—'}</span></div>
+        </div>`;
+    }
+
+    case 'win-quick-controls': {
+      const aud = s.audio || {};
+      const perf = s.performance || { pollMode: 'balanced', gameLeanActive: false };
+      const circ = s.circadian || { config: { enabled: false }, target: { kelvin: 6500, phase: 'day' } };
+      const mo = s.hardware?.menuOnly || {};
+      const pwrOn = s.hardware?.readable?.powerMode !== 'standby' && s.hardware?.readable?.powerMode !== 'off';
+      const meta = `${esc(POLL_LABELS[perf.pollMode] || perf.pollMode)}${perf.gameLeanActive ? ' · <span style="color:var(--warn)">Auto-lean</span>' : ''}`;
+      return `
+        ${tileHdr('Quick Controls', meta)}
+        <div class="tile-body">
+          <div class="quick-ctrl-grid">
+            <button class="btn ${aud.default?.muted ? 'danger active' : ''}" data-audio-mute="1">${aud.default?.muted ? '🔇 Unmute' : '🔊 Speakers'}<small>${num(aud.default?.volume ?? 70)}%</small></button>
+            <button class="btn ${aud.micMuted ? 'danger active' : ''}" data-audio-mic="1">${aud.micMuted ? '🎙 Mic off' : '🎙 Mic live'}<small>${aud.micMuted ? 'Muted' : 'Active'}</small></button>
+            <button class="btn ${circ.config?.enabled ? 'active' : ''}" data-qc-circadian="1">☀ Circadian<small>${circ.config?.enabled ? `${circ.target?.kelvin ?? 6500}K` : 'Off'}</small></button>
+            <button class="btn ${perf.pollMode === 'lean' || perf.pollMode === 'eco' ? 'active' : ''}" data-qc-perf="1">⚡ Polling<small>${esc(POLL_LABELS[perf.pollMode] || perf.pollMode)}</small></button>
+            <button class="btn ${mo.rotate === '180' ? 'active' : ''}" data-qc-rot="1">⟳ Flip 180°<small>${mo.rotate === '180' ? 'Inverted' : 'Normal'}</small></button>
+            <button class="btn ${pwrOn ? 'danger' : 'active'}" data-qc-blank="1">⏻ Display<small>${pwrOn ? 'Screen off' : 'Wake'}</small></button>
+          </div>
+          ${rowSpan > 1 ? `<div class="quick-ctrl-grid" style="margin-top:auto;">
+            <button class="btn" data-qc-sys="screenshot">✂ Snip<small>Capture</small></button>
+            <button class="btn" data-qc-sys="night-light">🌅 Night<small>Settings</small></button>
+            <button class="btn" data-qc-sys="focus-assist">☾ DND<small>Focus</small></button>
+            <button class="btn" data-qc-sys="sound-settings">♫ Sound<small>Windows</small></button>
+            <button class="btn" data-qc-sys="display-settings">🖥 Display<small>Windows</small></button>
+            <button class="btn" data-qc-sys="task-manager">▤ Tasks<small>Task Mgr</small></button>
+          </div>` : ''}
+        </div>`;
+    }
 
     case 'health-score':
       return `
-        ${tileHdr('PC Health', `${h.alerts?.length || 0} alert${h.alerts?.length === 1 ? '' : 's'}`)}
+        ${tileHdr('PC Health', `<span data-bind="health-meta">${h.alerts?.length || 0} alert${h.alerts?.length === 1 ? '' : 's'}</span>`)}
         <div class="tile-body">
           <div style="display:flex;align-items:center;gap:14px;">
             <canvas data-health-gauge width="96" height="96" style="width:96px;height:96px;flex-shrink:0;"></canvas>
             <div style="flex:1;display:grid;gap:5px;font-size:12px;">
-              <div class="kv-row"><span>Temperatures</span><strong style="color:var(--accent)">${num(h.subScores?.thermal ?? 100)}</strong></div>
-              <div class="kv-row"><span>Storage</span><strong>${num(h.subScores?.storage ?? 100)}</strong></div>
-              <div class="kv-row"><span>Memory</span><strong>${num(h.subScores?.memory ?? 100)}</strong></div>
-              <div class="kv-row"><span>Network</span><strong>${num(h.subScores?.network ?? 100)}</strong></div>
+              <div class="kv-row"><span>Temperatures</span><strong style="color:var(--accent)" data-bind="health-thermal">${num(h.subScores?.thermal ?? 100)}</strong></div>
+              <div class="kv-row"><span>Storage</span><strong data-bind="health-storage">${num(h.subScores?.storage ?? 100)}</strong></div>
+              <div class="kv-row"><span>Memory</span><strong data-bind="health-memory">${num(h.subScores?.memory ?? 100)}</strong></div>
+              <div class="kv-row"><span>Network</span><strong data-bind="health-network">${num(h.subScores?.network ?? 100)}</strong></div>
             </div>
           </div>
-          <div class="sub-num" style="margin-top:auto;">${h.alerts?.[0] ? `⚠ ${esc(h.alerts[0].label)}: ${esc(h.alerts[0].value)}` : '✓ Everything looks good'}</div>
+          <div class="sub-num" style="margin-top:auto;" data-bind="health-alert">${h.alerts?.[0] ? `⚠ ${esc(h.alerts[0].label)}: ${esc(h.alerts[0].value)}` : '✓ Everything looks good'}</div>
           ${rowSpan > 1 ? '<button class="btn primary touch" data-action="export-report">Save health report</button>' : ''}
         </div>`;
 
@@ -245,11 +315,11 @@ function widgetHtml(widgetId, rowSpan = 2, colSpan = 4) {
 
     case 'network-quality':
       return `
-        ${tileHdr('Network', net.lossPct == null ? '' : `Loss ${num(net.lossPct)}%`)}
+        ${tileHdr('Network', `<span data-bind="net-meta">${net.lossPct == null ? '' : `Loss ${num(net.lossPct)}%`}</span>`)}
         <div class="tile-body">
-          <div class="kv-row"><span class="big-num">${net.pingMs == null ? '—' : `${Math.round(net.pingMs)} ms`}</span><span class="sub-num">Jitter ${net.jitterMs == null ? '—' : `${num(net.jitterMs, 1)} ms`}</span></div>
+          <div class="kv-row"><span class="big-num" data-bind="net-ping">${net.pingMs == null ? '—' : `${Math.round(net.pingMs)} ms`}</span><span class="sub-num" data-bind="net-jitter">Jitter ${net.jitterMs == null ? '—' : `${num(net.jitterMs, 1)} ms`}</span></div>
           <canvas class="spark-canvas" data-spark="net"></canvas>
-          <div class="kv-row"><span class="sub-num">↓ ${((net.rxKbps || 0) / 1000).toFixed(2)} Mb/s</span><span class="sub-num">↑ ${((net.txKbps || 0) / 1000).toFixed(2)} Mb/s</span></div>
+          <div class="kv-row"><span class="sub-num" data-bind="net-rx">↓ ${((net.rxKbps || 0) / 1000).toFixed(2)} Mb/s</span><span class="sub-num" data-bind="net-tx">↑ ${((net.txKbps || 0) / 1000).toFixed(2)} Mb/s</span></div>
         </div>`;
 
     case 'process-watchdog': {
@@ -444,8 +514,9 @@ function renderGrid() {
   const grid = document.getElementById('stripGrid');
   const page = currentPage();
   grid.innerHTML = page.tiles.map((tile, idx) => tileMarkup(tile, idx, page.tiles.length)).join('');
-  bindTileHandlers();
+  bindTileHandlers(grid);
   drawLiveVisuals();
+  ensureAnimLoop();
 }
 
 /** Surgically re-renders all visible tiles showing a given widget id (preserves other tiles/canvases/inputs). */
@@ -458,9 +529,10 @@ function renderTile(widgetId) {
     const tile = page.tiles[idx];
     if (!tile) return;
     el.innerHTML = widgetHtml(tile.widget, tile.row, tile.col);
+    bindTileHandlers(el);
   });
-  bindTileHandlers();
   drawLiveVisuals();
+  ensureAnimLoop();
 }
 
 function renderTilesInSet(widgetSet) {
@@ -472,7 +544,6 @@ function renderTilesInSet(widgetSet) {
     return;
   }
   const page = currentPage();
-  let changed = false;
   document.querySelectorAll('.tile[data-widget]').forEach((el) => {
     const w = el.dataset.widget;
     if (!widgetSet.has(w)) return;
@@ -481,10 +552,142 @@ function renderTilesInSet(widgetSet) {
     const tile = page.tiles[idx];
     if (!tile) return;
     el.innerHTML = widgetHtml(tile.widget, tile.row, tile.col);
-    changed = true;
+    bindTileHandlers(el);
   });
-  if (changed) bindTileHandlers();
   drawLiveVisuals();
+  ensureAnimLoop();
+}
+
+/** Patches high-frequency telemetry tiles in place to preserve <canvas> elements and scroll positions. */
+function patchTelemetryTiles() {
+  if (!state.snapshot || state.editMode) return;
+  const s = state.snapshot;
+  const t = s.telemetry || {};
+  const gpu = t.gpus?.[0] || null;
+  const net = t.network || {};
+  const h = s.health || { score: 100, grade: 'Good', subScores: {}, alerts: [], peaks: {} };
+  const peaks = h.peaks || {};
+  const setText = (el, bind, txt) => {
+    const node = el.querySelector(`[data-bind="${bind}"]`);
+    if (node && node.textContent !== txt) node.textContent = txt;
+  };
+  const fallbackRedraw = new Set();
+
+  document.querySelectorAll('.tile[data-widget]').forEach((el) => {
+    const w = el.dataset.widget;
+    if (w === 'cpu-matrix') {
+      const cores = (t.cpu?.perCore || []).slice(0, 16);
+      const barsWrap = el.querySelector('[data-core-bars]');
+      if ((barsWrap ? Number(barsWrap.dataset.coreBars) : 0) !== cores.length) { fallbackRedraw.add(w); return; }
+      setText(el, 'cpu-meta', `${num(t.cpu?.freqGhz, 1)} GHz · ${t.cpu?.tempC == null ? 'temp —' : `${Math.round(t.cpu.tempC)}°C`}`);
+      setText(el, 'cpu-load', `${Math.round(t.cpu?.loadPct ?? 0)}%`);
+      setText(el, 'cpu-sub', `${num(t.cpu?.cores ?? 0)} threads · RAM ${Math.round(t.memory?.usedPct ?? 0)}%`);
+      if (barsWrap) {
+        const fills = barsWrap.querySelectorAll('.core-bar i');
+        cores.forEach((c, i) => {
+          if (fills[i]) fills[i].style.height = `${Math.min(100, Math.max(0, c))}%`;
+        });
+      }
+    } else if (w === 'gpu-radar') {
+      const hasEmpty = Boolean(el.querySelector('[data-gpu-empty]'));
+      if (Boolean(gpu) === hasEmpty) { fallbackRedraw.add(w); return; }
+      if (!gpu) return;
+      setText(el, 'gpu-meta', `${gpu.powerW == null ? '' : `${Math.round(gpu.powerW)} W · `}${gpu.tempC == null ? 'temp —' : `${Math.round(gpu.tempC)}°C`}`);
+      setText(el, 'gpu-load', `${Math.round(gpu.loadPct ?? 0)}%`);
+      setText(el, 'gpu-vram', gpu.vramTotalMb ? `VRAM ${(gpu.vramUsedMb / 1024).toFixed(1)}/${(gpu.vramTotalMb / 1024).toFixed(0)} GB` : '');
+      setText(el, 'gpu-name', String(gpu.name || ''));
+      setText(el, 'gpu-fan', gpu.fanPct == null ? '' : `Fan ${num(gpu.fanPct)}%`);
+    } else if (w === 'network-quality') {
+      setText(el, 'net-meta', net.lossPct == null ? '' : `Loss ${num(net.lossPct)}%`);
+      setText(el, 'net-ping', net.pingMs == null ? '—' : `${Math.round(net.pingMs)} ms`);
+      setText(el, 'net-jitter', `Jitter ${net.jitterMs == null ? '—' : `${num(net.jitterMs, 1)} ms`}`);
+      setText(el, 'net-rx', `↓ ${((net.rxKbps || 0) / 1000).toFixed(2)} Mb/s`);
+      setText(el, 'net-tx', `↑ ${((net.txKbps || 0) / 1000).toFixed(2)} Mb/s`);
+    } else if (w === 'health-score') {
+      setText(el, 'health-meta', `${h.alerts?.length || 0} alert${h.alerts?.length === 1 ? '' : 's'}`);
+      setText(el, 'health-thermal', num(h.subScores?.thermal ?? 100));
+      setText(el, 'health-storage', num(h.subScores?.storage ?? 100));
+      setText(el, 'health-memory', num(h.subScores?.memory ?? 100));
+      setText(el, 'health-network', num(h.subScores?.network ?? 100));
+      setText(el, 'health-alert', h.alerts?.[0] ? `⚠ ${h.alerts[0].label}: ${h.alerts[0].value}` : '✓ Everything looks good');
+    } else if (w === 'thermals-fans') {
+      const fans = Array.isArray(t.fans) && t.fans.length
+        ? t.fans.slice(0, 6)
+        : (gpu?.fanPct != null ? [{ name: 'GPU', pct: gpu.fanPct }] : []);
+      const fanWrap = el.querySelector('[data-fan-count]');
+      if (!fanWrap || Number(fanWrap.dataset.fanCount) !== fans.length) { fallbackRedraw.add(w); return; }
+      const cpuT = t.cpu?.tempC;
+      const gpuT = gpu?.tempC;
+      setText(el, 'th-src', formatSensorSource(t.sensorSource));
+      setText(el, 'th-cpu', cpuT == null ? '—' : `${Math.round(cpuT)}°C`);
+      setText(el, 'th-cpu-peak', `Peak ${peaks.cpuTempC ? `${Math.round(peaks.cpuTempC)}°C` : '—'}`);
+      setText(el, 'th-gpu', gpuT == null ? '—' : `${Math.round(gpuT)}°C`);
+      setText(el, 'th-gpu-peak', `Peak ${peaks.gpuTempC ? `${Math.round(peaks.gpuTempC)}°C` : '—'}`);
+      const thCardClass = (v) => `thermal-card${v == null ? '' : v >= 85 ? ' hot' : v >= 75 ? ' warm' : ''}`;
+      const cpuCard = el.querySelector('[data-th-card="cpu"]');
+      if (cpuCard) cpuCard.className = thCardClass(cpuT);
+      const gpuCard = el.querySelector('[data-th-card="gpu"]');
+      if (gpuCard) gpuCard.className = thCardClass(gpuT);
+      const chipNodes = fanWrap.querySelectorAll('.fan-chip strong');
+      fans.forEach((f, i) => {
+        if (chipNodes[i]) chipNodes[i].textContent = f.rpm != null ? `${Math.round(f.rpm)} RPM` : `${Math.round(f.pct ?? 0)}%`;
+      });
+      const pkEl = el.querySelector('[data-bind="th-peaks"]');
+      if (pkEl) {
+        const spans = pkEl.querySelectorAll('span');
+        if (spans[0]) spans[0].textContent = `Max power ${peaks.maxPowerW ? `${Math.round(peaks.maxPowerW)}W` : '—'}`;
+        if (spans[1]) spans[1].textContent = `RAM ${peaks.ramUsedPct ? `${Math.round(peaks.ramUsedPct)}%` : '—'}`;
+        if (spans[2]) spans[2].textContent = `Ping ${peaks.maxPingMs ? `${Math.round(peaks.maxPingMs)}ms` : '—'}`;
+      }
+    } else if (w === 'process-watchdog') {
+      if (renderHeld() || el.querySelector('.armed')) return;
+      const body = el.querySelector('.tile-body');
+      const tbody = el.querySelector('tbody');
+      const rowSpan = Number(el.dataset.row) || 1;
+      const procs = (t.processes || []).slice(0, rowSpan > 1 ? 8 : 4);
+      if (!tbody || !procs.length) { fallbackRedraw.add(w); return; }
+      const top = body ? body.scrollTop : 0;
+      tbody.innerHTML = procs.map((p) => `<tr><td>${esc(p.name)}</td><td class="num">${p.cpuPct == null ? '—' : `${num(p.cpuPct, 1)}%`}</td><td class="num">${Math.round(p.ramMb || 0)} MB</td><td style="text-align:right"><button class="btn danger btn-xs" data-proc-end="${Number(p.pid)}" data-proc-name="${esc(p.name)}">End</button></td></tr>`).join('');
+      if (body) body.scrollTop = top;
+      el.querySelectorAll('[data-proc-end]').forEach((btn) => {
+        btn.onclick = run(async () => {
+          const name = btn.dataset.procName || 'process';
+          if (!confirmTap(btn)) return;
+          await api('POST', '/api/processes/terminate', { pid: Number(btn.dataset.procEnd) });
+          toast(`Ended ${name}`);
+        });
+      });
+    } else if (w === 'sonora-mixer') {
+      if (renderHeld() || (el.contains(document.activeElement) && ['INPUT', 'SELECT'].includes(document.activeElement?.tagName))) return;
+      const aud = s.audio || { default: { volume: 70, muted: false }, sessions: [] };
+      const rowSpan = Number(el.dataset.row) || 1;
+      const sessions = (aud.sessions || []).slice(0, rowSpan > 1 ? 4 : 1);
+      const curIds = [...el.querySelectorAll('[data-audio-session]')].map((x) => x.dataset.audioSession).join('|');
+      const nextIds = sessions.map((x) => String(x.id)).join('|');
+      if (curIds !== nextIds) { fallbackRedraw.add(w); return; }
+      const mBtn = el.querySelector('[data-audio-mute]');
+      if (mBtn) { mBtn.classList.toggle('danger', Boolean(aud.default?.muted)); mBtn.textContent = aud.default?.muted ? 'Unmute' : 'Mute'; }
+      const micBtn = el.querySelector('[data-audio-mic]');
+      if (micBtn) { micBtn.classList.toggle('danger', Boolean(aud.micMuted)); micBtn.textContent = aud.micMuted ? 'Mic muted' : 'Mute mic'; }
+      const mInp = el.querySelector('[data-audio-master]');
+      if (mInp && aud.default?.volume != null) {
+        mInp.value = String(Math.round(aud.default.volume));
+        if (mInp.nextElementSibling) mInp.nextElementSibling.textContent = `${num(aud.default.volume)}%`;
+      }
+      sessions.forEach((ses) => {
+        const inp = el.querySelector(`[data-audio-session="${CSS.escape(String(ses.id))}"]`);
+        if (inp) {
+          inp.value = String(Math.round(ses.volume ?? 0));
+          if (inp.nextElementSibling) inp.nextElementSibling.textContent = `${num(ses.volume)}%`;
+        }
+      });
+    } else if (w === 'smart-storage' || w === 'now-playing') {
+      fallbackRedraw.add(w);
+    }
+  });
+
+  if (fallbackRedraw.size) renderTilesInSet(fallbackRedraw);
+  else drawLiveVisuals();
 }
 
 /**
@@ -608,10 +811,13 @@ function drawLiveVisuals() {
   const cpu = hist.map((h) => h.cpuLoadPct ?? 0);
   const gpu = hist.map((h) => h.gpuLoadPct ?? 0);
   const pings = hist.map((h) => h.pingMs ?? 0);
+  const cpuTemps = hist.map((h) => h.cpuTempC ?? 0);
+  const gpuTemps = hist.map((h) => h.gpuTempC ?? 0);
   const pingMax = Math.max(40, ...pings);
   document.querySelectorAll('[data-spark="cpu"]').forEach((c) => drawSparkline(c, cpu, { color: '#38bdf8', max: 100 }));
   document.querySelectorAll('[data-spark="gpu"]').forEach((c) => drawSparkline(c, gpu, { color: '#f59e0b', max: 100 }));
   document.querySelectorAll('[data-spark="net"]').forEach((c) => drawSparkline(c, pings, { color: '#10b981', max: pingMax }));
+  document.querySelectorAll('[data-spark="thermals"]').forEach((c) => drawSparkline(c, cpuTemps, { color: '#f59e0b', max: 100, secondary: gpuTemps, color2: '#38bdf8' }));
   const hScore = state.snapshot?.health?.score ?? 100;
   document.querySelectorAll('[data-health-gauge]').forEach((c) => drawRadialGauge(c, hScore, hScore >= 80 ? '#10b981' : hScore >= 55 ? '#f59e0b' : '#f43f5e'));
 
@@ -623,15 +829,30 @@ function drawLiveVisuals() {
 }
 
 const LABELS = { backlight: 'Backlight', brightness: 'Brightness', contrast: 'Contrast', sharpness: 'Sharpness', 'low-blue-light': 'Blue-light filter', effect: 'Picture mode', overdrive: 'Overdrive', dcr: 'Dynamic contrast' };
+const THROTTLED_HW_KEYS = new Set(['backlight', 'brightness', 'contrast']);
+const sendHwThrottled = throttleAsync((key, val) => api('POST', '/api/hardware/settings', { [key]: val }), 120);
+const sendKelvinThrottled = throttleAsync((val) => api('POST', '/api/hardware/kelvin', { kelvin: val }), 120);
+const sendMasterVolThrottled = throttleAsync((val) => api('POST', '/api/audio', { action: 'master-volume', volume: val }), 120);
+const sendSessionVolThrottled = throttleAsync((id, val) => api('POST', '/api/audio', { action: 'session', id, volume: val }), 120);
 
-function bindTileHandlers() {
-  const on = (sel, ev, fn) => document.querySelectorAll(sel).forEach((el) => { el[ev] = run(() => fn(el)); });
-  document.querySelectorAll('iframe[src^="/widgets/custom/"]').forEach((fr) => {
+function bindTileHandlers(root = document) {
+  const qAll = (sel) => root.querySelectorAll(sel);
+  const on = (sel, ev, fn) => qAll(sel).forEach((el) => { el[ev] = run(() => fn(el)); });
+  qAll('iframe[src^="/widgets/custom/"]').forEach((fr) => {
     fr.onload = () => sendCustomWidgetState(fr);
   });
 
-  document.querySelectorAll('[data-hw], [data-kelvin]').forEach((inp) => {
-    inp.oninput = () => { inp.nextElementSibling.textContent = inp.value; };
+  qAll('[data-hw]').forEach((inp) => {
+    inp.oninput = () => {
+      if (inp.nextElementSibling) inp.nextElementSibling.textContent = inp.value;
+      if (THROTTLED_HW_KEYS.has(inp.dataset.hw)) sendHwThrottled(inp.dataset.hw, Number(inp.value));
+    };
+  });
+  qAll('[data-kelvin]').forEach((inp) => {
+    inp.oninput = () => {
+      if (inp.nextElementSibling) inp.nextElementSibling.textContent = inp.value;
+      sendKelvinThrottled(Number(inp.value));
+    };
   });
   on('[data-hw]', 'onchange', async (inp) => {
     await api('POST', '/api/hardware/settings', { [inp.dataset.hw]: Number(inp.value) });
@@ -649,7 +870,6 @@ function bindTileHandlers() {
     const next = btn.dataset.cur === 'on' ? 'off' : 'on';
     await api('POST', '/api/hardware/settings', { [btn.dataset.hwToggle]: next });
     toast(`${LABELS[btn.dataset.hwToggle]}: ${next}`);
-    await refreshStatus();
   });
   on('[data-osd]', 'onclick', (btn) => api('POST', '/api/osd/action', { action: btn.dataset.osd }));
   on('[data-osd-key]', 'onclick', (btn) => api('POST', '/api/osd/action', { action: 'key', key: btn.dataset.osdKey }));
@@ -662,22 +882,30 @@ function bindTileHandlers() {
     setTimeout(() => btn.classList.remove('pressed'), 180);
     await api('POST', '/api/macros/execute', { action: tile.action });
     toast(tile.label);
-    if (['preset', 'kelvin', 'blank', 'ha-toggle', 'obs'].includes(tile.action?.type)) await refreshStatus();
+    if (['preset', 'ha-toggle', 'obs'].includes(tile.action?.type)) await refreshStatus({ soft: true });
   });
   on('[data-obs]', 'onclick', async (btn) => {
     await api('POST', '/api/obs', { action: btn.dataset.obs });
     if (btn.dataset.obs === 'save-replay') toast('Replay saved');
-    await refreshStatus();
   });
-  on('[data-obs-scene]', 'onclick', async (btn) => { await api('POST', '/api/obs', { action: 'scene', scene: btn.dataset.obsScene }); await refreshStatus(); });
-  on('[data-ha-id]', 'onclick', async (btn) => { btn.disabled = true; await api('POST', '/api/integrations/smarthome', { id: btn.dataset.haId }); await refreshStatus(); });
-  document.querySelectorAll('[data-audio-master], [data-audio-session]').forEach((inp) => {
-    inp.oninput = () => { inp.nextElementSibling.textContent = `${inp.value}%`; };
+  on('[data-obs-scene]', 'onclick', async (btn) => { await api('POST', '/api/obs', { action: 'scene', scene: btn.dataset.obsScene }); });
+  on('[data-ha-id]', 'onclick', async (btn) => { btn.disabled = true; await api('POST', '/api/integrations/smarthome', { id: btn.dataset.haId }); });
+  qAll('[data-audio-master]').forEach((inp) => {
+    inp.oninput = () => {
+      if (inp.nextElementSibling) inp.nextElementSibling.textContent = `${inp.value}%`;
+      sendMasterVolThrottled(Number(inp.value));
+    };
+  });
+  qAll('[data-audio-session]').forEach((inp) => {
+    inp.oninput = () => {
+      if (inp.nextElementSibling) inp.nextElementSibling.textContent = `${inp.value}%`;
+      sendSessionVolThrottled(inp.dataset.audioSession, Number(inp.value));
+    };
   });
   on('[data-audio-master]', 'onchange', (inp) => api('POST', '/api/audio', { action: 'master-volume', volume: Number(inp.value) }));
   on('[data-audio-session]', 'onchange', (inp) => api('POST', '/api/audio', { action: 'session', id: inp.dataset.audioSession, volume: Number(inp.value) }));
-  on('[data-audio-mic]', 'onclick', async () => { await api('POST', '/api/audio', { action: 'mic-mute' }); await refreshStatus(); });
-  on('[data-audio-mute]', 'onclick', async () => { await api('POST', '/api/audio', { action: 'master-mute' }); await refreshStatus(); });
+  on('[data-audio-mic]', 'onclick', () => api('POST', '/api/audio', { action: 'mic-mute' }));
+  on('[data-audio-mute]', 'onclick', () => api('POST', '/api/audio', { action: 'master-mute' }));
   on('[data-media]', 'onclick', (btn) => api('POST', '/api/media', { action: btn.dataset.media }));
   on('[data-cw-pick]', 'onchange', (sel) => { state.customWidgetIdx = Number(sel.value); renderTile('custom-slot'); });
   on('[data-proc-end]', 'onclick', async (btn) => {
@@ -688,6 +916,45 @@ function bindTileHandlers() {
   });
   on('[data-action="export-report"]', 'onclick', downloadHealthReport);
   on('[data-action="dock-sonora"]', 'onclick', dockSonora);
+  on('[data-action="reset-peaks"]', 'onclick', async () => {
+    const res = await api('POST', '/api/health/reset-peaks');
+    if (state.snapshot?.health && res?.peaks) state.snapshot.health.peaks = res.peaks;
+    patchTelemetryTiles();
+    toast('Session peaks reset');
+  });
+  on('[data-qc-circadian]', 'onclick', async () => {
+    const enabled = !state.snapshot?.circadian?.config?.enabled;
+    const out = await api('POST', '/api/circadian', { enabled, applyNow: enabled });
+    if (state.snapshot) state.snapshot.circadian = { config: out.config, target: out.target, lastApplied: out.lastApplied };
+    renderTile('win-quick-controls');
+    toast(enabled ? `Circadian sync on (${out.target?.kelvin ?? 6500}K)` : 'Circadian sync off');
+  });
+  on('[data-qc-perf]', 'onclick', async () => {
+    const cur = state.snapshot?.performance?.pollMode || 'balanced';
+    const next = POLL_CYCLE[(POLL_CYCLE.indexOf(cur) + 1) % POLL_CYCLE.length];
+    const gameAutoLean = state.snapshot?.performance?.gameAutoLean !== false;
+    await api('POST', '/api/ui-state', { performance: { pollMode: next, gameAutoLean } });
+    if (state.snapshot) state.snapshot.performance = { ...(state.snapshot.performance || {}), pollMode: next, gameAutoLean };
+    renderTile('win-quick-controls');
+    toast(`Polling: ${POLL_LABELS[next]}`);
+  });
+  on('[data-qc-rot]', 'onclick', async () => {
+    const cur = state.snapshot?.hardware?.menuOnly?.rotate;
+    const degrees = cur === '180' ? 0 : 180;
+    const res = await api('POST', '/api/hardware/rotation', { degrees });
+    if (state.snapshot && res?.hardware) state.snapshot.hardware = res.hardware;
+    renderTile('win-quick-controls');
+    toast(`Display orientation: ${degrees}°`);
+  });
+  on('[data-qc-blank]', 'onclick', async () => {
+    const isOn = state.snapshot?.hardware?.readable?.powerMode !== 'standby' && state.snapshot?.hardware?.readable?.powerMode !== 'off';
+    await api('POST', '/api/hardware/power', { action: isOn ? 'blank' : 'unblank' });
+  });
+  on('[data-qc-sys]', 'onclick', async (btn) => {
+    const cmd = btn.dataset.qcSys;
+    await api('POST', '/api/macros/execute', { action: { type: 'system', command: cmd } });
+    toast(btn.textContent.trim().split('\n')[0]);
+  });
   on('[data-action="cycle-viz"]', 'onclick', (b) => {
     const order = ['spectrum', 'oscilloscope', 'vectorscope'];
     state.vizMode = order[(order.indexOf(state.vizMode) + 1) % order.length];
@@ -704,7 +971,7 @@ function bindTileHandlers() {
     state.timerRunning = false;
     renderTile('focus-notes');
   });
-  document.querySelectorAll('[data-scratchpad]').forEach((sp) => {
+  qAll('[data-scratchpad]').forEach((sp) => {
     sp.onchange = run(async () => {
       await api('POST', '/api/ui-state', { notes: sp.value });
       if (state.snapshot?.uiState) state.snapshot.uiState.notes = sp.value;
@@ -712,33 +979,43 @@ function bindTileHandlers() {
     });
   });
 
-  // Desk widget handlers
-  bindDeskHandlers({
-    api,
-    toast,
-    getSnapshot: () => state.snapshot,
-    setDesk: (snap) => { if (state.snapshot) state.snapshot.desk = snap; },
-    renderGrid,
-    renderTile,
-    openAmbientFullscreen,
-  });
-  bindExtraHandlers({
-    api,
-    toast,
-    getSnapshot: () => state.snapshot,
-    setDesk: (snap) => { if (state.snapshot) state.snapshot.desk = snap; },
-    renderTile,
-  });
+  const needsDesk = root === document
+    || root.id === 'stripGrid'
+    || ['big-clock', 'todo-checklist', 'chrono-timers', 'world-clocks-planner', 'clipboard-snippets', 'quick-calc', 'live-feeds', 'soundpad-ambient', 'tally-counters', 'ics-calendar', 'desk-arcade', 'ambient-canvas', 'air-daylight'].includes(root.dataset?.widget);
+  if (needsDesk) {
+    bindDeskHandlers({
+      api,
+      toast,
+      getSnapshot: () => state.snapshot,
+      setDesk: (snap) => { if (state.snapshot) state.snapshot.desk = snap; },
+      renderGrid,
+      renderTile,
+      openAmbientFullscreen,
+    });
+  }
+  const needsExtra = root === document
+    || root.id === 'stripGrid'
+    || EXTRA_SYNC_WIDGETS.has(root.dataset?.widget)
+    || ['photo-frame', 'break-buddy', 'countdowns', 'market-ticker'].includes(root.dataset?.widget);
+  if (needsExtra) {
+    bindExtraHandlers({
+      api,
+      toast,
+      getSnapshot: () => state.snapshot,
+      setDesk: (snap) => { if (state.snapshot) state.snapshot.desk = snap; },
+      renderTile,
+    });
+  }
 
   // Layout edit bar handlers
-  document.querySelectorAll('[data-tile-widget]').forEach((sel) => {
+  qAll('[data-tile-widget]').forEach((sel) => {
     sel.onchange = () => {
       currentPage().tiles[Number(sel.dataset.tileWidget)].widget = sel.value;
       saveLayout();
       renderGrid();
     };
   });
-  document.querySelectorAll('[data-resize-w]').forEach((btn) => {
+  qAll('[data-resize-w]').forEach((btn) => {
     btn.onclick = () => {
       const t = currentPage().tiles[Number(btn.dataset.idx)];
       t.col = Math.max(2, Math.min(12, t.col + Number(btn.dataset.resizeW)));
@@ -746,7 +1023,7 @@ function bindTileHandlers() {
       renderGrid();
     };
   });
-  document.querySelectorAll('[data-resize-h]').forEach((btn) => {
+  qAll('[data-resize-h]').forEach((btn) => {
     btn.onclick = () => {
       const t = currentPage().tiles[Number(btn.dataset.resizeH)];
       t.row = (t.row % 3) + 1;
@@ -754,7 +1031,7 @@ function bindTileHandlers() {
       renderGrid();
     };
   });
-  document.querySelectorAll('[data-swap]').forEach((btn) => {
+  qAll('[data-swap]').forEach((btn) => {
     btn.onclick = () => {
       const page = currentPage();
       const i = Number(btn.dataset.idx);
@@ -765,7 +1042,7 @@ function bindTileHandlers() {
       renderGrid();
     };
   });
-  document.querySelectorAll('[data-tile-del]').forEach((btn) => {
+  qAll('[data-tile-del]').forEach((btn) => {
     btn.onclick = () => {
       if (!confirmTap(btn, '?')) return;
       currentPage().tiles.splice(Number(btn.dataset.tileDel), 1);
@@ -828,6 +1105,17 @@ function loadLayoutLocal() {
 /* ---------------- App & Widget Gallery ---------------- */
 
 const galleryOverlay = document.getElementById('appGalleryOverlay');
+const ambientOverlay = document.getElementById('ambientFullscreenOverlay');
+const lockOverlay = document.getElementById('touchLockOverlay');
+const ssOverlay = document.getElementById('screensaverOverlay');
+const cockpitRoot = document.querySelector('.cockpit-root');
+let galleryOpener = null;
+
+function syncBackgroundInert() {
+  if (!cockpitRoot) return;
+  cockpitRoot.inert = overlaysOpen() || state.screensaverOn;
+}
+
 function renderGallery() {
   const catsHost = document.getElementById('galleryCats');
   const gridHost = document.getElementById('galleryGrid');
@@ -866,24 +1154,34 @@ function renderGallery() {
       saveLayout();
       renderGrid();
       toast(`Added ${def.name} to ${currentPage().label}`);
-      galleryOverlay.classList.add('hidden');
+      closeGallery();
     };
   });
 }
 
 function openGallery() {
+  galleryOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   renderGallery();
   galleryOverlay.classList.remove('hidden');
+  syncBackgroundInert();
+  document.getElementById('gallerySearch')?.focus();
+}
+
+function closeGallery() {
+  if (galleryOverlay.classList.contains('hidden')) return;
+  galleryOverlay.classList.add('hidden');
+  syncBackgroundInert();
+  galleryOpener?.focus?.();
+  galleryOpener = null;
 }
 
 document.getElementById('btnAppGallery').onclick = openGallery;
-document.getElementById('btnCloseGallery').onclick = () => galleryOverlay.classList.add('hidden');
-galleryOverlay.addEventListener('click', (e) => { if (e.target === galleryOverlay) galleryOverlay.classList.add('hidden'); });
+document.getElementById('btnCloseGallery').onclick = closeGallery;
+galleryOverlay.addEventListener('click', (e) => { if (e.target === galleryOverlay) closeGallery(); });
 document.getElementById('gallerySearch').oninput = (e) => { state.gallerySearch = e.target.value; renderGallery(); };
 
 /* ---------------- Full-screen Ambient Art ---------------- */
 
-const ambientOverlay = document.getElementById('ambientFullscreenOverlay');
 function renderAmbientHud() {
   const host = document.getElementById('ambientHudScenes');
   host.innerHTML = AMBIENT_SCENES.map((sc) => `<button class="btn btn-xs ${ambientArt.scene === sc.id ? 'active' : ''}" data-afull-scene="${sc.id}">${sc.label}</button>`).join('');
@@ -894,8 +1192,14 @@ function renderAmbientHud() {
 function openAmbientFullscreen() {
   renderAmbientHud();
   ambientOverlay.classList.remove('hidden');
+  syncBackgroundInert();
+  ensureAnimLoop();
 }
-document.getElementById('btnExitAmbient').onclick = () => ambientOverlay.classList.add('hidden');
+document.getElementById('btnExitAmbient').onclick = () => {
+  ambientOverlay.classList.add('hidden');
+  syncBackgroundInert();
+  ensureAnimLoop();
+};
 
 /* ---------------- Shared actions ---------------- */
 
@@ -967,16 +1271,22 @@ document.getElementById('btnThemeCycle').onclick = run(async () => {
   await api('POST', '/api/ui-state', { theme: next.id });
 });
 document.getElementById('btnBlank').onclick = run(async () => {
-  const isOn = state.snapshot?.hardware?.readable?.powerMode === 'on';
+  const isOn = state.snapshot?.hardware?.readable?.powerMode !== 'standby' && state.snapshot?.hardware?.readable?.powerMode !== 'off';
   await api('POST', '/api/hardware/power', { action: isOn ? 'blank' : 'unblank' });
-  await refreshStatus();
 });
 
 const editToolbar = document.getElementById('editToolbar');
+const editRenameForm = document.getElementById('editRenameForm');
+const editPageNameInput = document.getElementById('editPageNameInput');
+function closeRenameForm() {
+  editRenameForm?.classList.add('hidden');
+  document.getElementById('btnRenamePage')?.classList.remove('hidden');
+}
 function setEditMode(on) {
   state.editMode = Boolean(on);
   document.getElementById('btnEditGrid').classList.toggle('active', state.editMode);
   editToolbar.classList.toggle('hidden', !state.editMode);
+  if (!state.editMode) closeRenameForm();
   renderGrid();
 }
 document.getElementById('btnEditGrid').onclick = () => setEditMode(!state.editMode);
@@ -993,17 +1303,27 @@ document.getElementById('btnAddPage').onclick = () => {
 };
 document.getElementById('btnRenamePage').onclick = () => {
   const page = currentPage();
-  const name = prompt('Page name:', page.label);
-  if (name && name.trim()) {
-    page.label = name.trim().slice(0, 16);
+  editPageNameInput.value = page.label;
+  document.getElementById('btnRenamePage').classList.add('hidden');
+  editRenameForm.classList.remove('hidden');
+  editPageNameInput.focus();
+  editPageNameInput.select();
+};
+document.getElementById('btnCancelRename').onclick = closeRenameForm;
+editRenameForm.onsubmit = (e) => {
+  e.preventDefault();
+  const next = editPageNameInput.value.trim();
+  if (next) {
+    currentPage().label = next.slice(0, 16);
     saveLayout();
     renderRail();
     renderHeaderMeta();
   }
+  closeRenameForm();
 };
-document.getElementById('btnDeletePage').onclick = () => {
+document.getElementById('btnDeletePage').onclick = (e) => {
   if (state.pages.length <= 1) return toast('Keep at least one page');
-  if (!confirm(`Delete page "${currentPage().label}"?`)) return;
+  if (!confirmTap(e.currentTarget, 'Sure?')) return;
   state.pages = state.pages.filter((p) => p.id !== state.activePage);
   state.activePage = state.pages[0].id;
   saveLayout();
@@ -1011,8 +1331,8 @@ document.getElementById('btnDeletePage').onclick = () => {
   renderHeaderMeta();
   renderGrid();
 };
-document.getElementById('btnResetLayout').onclick = () => {
-  if (!confirm('Reset all pages and tiles back to defaults?')) return;
+document.getElementById('btnResetLayout').onclick = (e) => {
+  if (!confirmTap(e.currentTarget, 'Sure?')) return;
   state.pages = structuredClone(DEFAULT_GRID_PAGES);
   state.activePage = state.pages[0].id;
   saveLayout();
@@ -1023,9 +1343,11 @@ document.getElementById('btnResetLayout').onclick = () => {
 };
 
 // Cleaning mode: blocks touches so you can wipe the screen (hold 2 s to exit)
-const lockOverlay = document.getElementById('touchLockOverlay');
 const unlockBtn = document.getElementById('btnUnlockHold');
-document.getElementById('btnTouchLock').onclick = () => lockOverlay.classList.remove('hidden');
+document.getElementById('btnTouchLock').onclick = () => {
+  lockOverlay.classList.remove('hidden');
+  syncBackgroundInert();
+};
 let holdTimer = null;
 let holdStart = 0;
 const HOLD_LABEL = 'Hold to exit';
@@ -1040,6 +1362,8 @@ const startHold = () => {
       holdTimer = null;
       lockOverlay.classList.add('hidden');
       unlockBtn.textContent = HOLD_LABEL;
+      syncBackgroundInert();
+      ensureAnimLoop();
     }
   }, 50);
 };
@@ -1075,15 +1399,31 @@ function connectWs() {
         state.snapshot.telemetry = msg.data.telemetry;
         state.snapshot.health = { ...state.snapshot.health, ...msg.data.health };
         state.snapshot.sonora = msg.data.sonora;
+        if (msg.data.performance) {
+          const prevLean = Boolean(state.snapshot.performance?.gameLeanActive);
+          state.snapshot.performance = msg.data.performance;
+          if (Boolean(msg.data.performance.gameLeanActive) !== prevLean) {
+            renderTile('win-quick-controls');
+          }
+        }
+        const telAudio = msg.data.telemetry?.audio;
+        if (telAudio) {
+          state.snapshot.audio = state.snapshot.audio || { default: {}, sessions: [] };
+          state.snapshot.audio.default = { ...(state.snapshot.audio.default || {}), ...telAudio };
+          if (telAudio.micMuted !== undefined) state.snapshot.audio.micMuted = Boolean(telAudio.micMuted);
+        }
         state.history.push({
           cpuLoadPct: msg.data.telemetry?.cpu?.loadPct ?? 0,
           gpuLoadPct: msg.data.telemetry?.gpus?.[0]?.loadPct ?? 0,
+          cpuTempC: msg.data.telemetry?.cpu?.tempC ?? null,
+          gpuTempC: msg.data.telemetry?.gpus?.[0]?.tempC ?? null,
           pingMs: msg.data.telemetry?.network?.pingMs ?? null,
         });
         if (state.history.length > 120) state.history.shift();
         renderHeaderMeta();
-        renderTilesInSet(TELEMETRY_WIDGETS);
+        patchTelemetryTiles();
         refreshArtwork();
+        ensureAnimLoop();
       } else if (msg.type === 'desk') {
         if (!state.snapshot) return;
         state.snapshot.desk = msg.data;
@@ -1100,10 +1440,49 @@ function connectWs() {
         if (!state.snapshot) return;
         state.snapshot.customWidgets = msg.data;
         renderTile('custom-slot');
+      } else if (msg.type === 'smartHome') {
+        if (!state.snapshot) return;
+        state.snapshot.smartHome = msg.data;
+        renderTile('smart-home');
+      } else if (msg.type === 'hardware') {
+        if (!state.snapshot) return;
+        state.snapshot.hardware = msg.data;
+        renderHeaderMeta();
+        renderTilesInSet(new Set(['display-controls', 'win-quick-controls']));
+        ensureAnimLoop();
+      } else if (msg.type === 'audio') {
+        if (!state.snapshot) return;
+        state.snapshot.audio = msg.data;
+        renderTilesInSet(new Set(['sonora-mixer', 'win-quick-controls']));
+      } else if (msg.type === 'macros') {
+        if (!state.snapshot) return;
+        state.snapshot.macros = msg.data;
+        renderTile('macro-deck');
+      } else if (msg.type === 'sonora') {
+        if (!state.snapshot) return;
+        state.snapshot.sonora = msg.data;
+        renderHeaderMeta();
+      } else if (msg.type === 'geometry') {
+        if (!state.snapshot) return;
+        const mode = msg.data?.mode || msg.data;
+        if (typeof mode === 'string') {
+          if (state.snapshot.uiState) state.snapshot.uiState.layoutMode = mode;
+          applyLayoutClass(mode);
+          renderGrid();
+        }
       } else if (msg.type === 'uiState') {
         if (!state.snapshot) return;
         const prevPages = JSON.stringify(state.pages);
         state.snapshot.uiState = msg.data;
+        if (msg.data?.circadian) {
+          state.snapshot.circadian = { ...(state.snapshot.circadian || {}), config: msg.data.circadian };
+          renderTile('win-quick-controls');
+        }
+        if (msg.data?.performance) {
+          state.snapshot.performance = { ...(state.snapshot.performance || {}), ...msg.data.performance };
+          renderTile('win-quick-controls');
+          ensureAnimLoop();
+        }
         applyTheme(msg.data?.theme, msg.data?.customTheme);
         applyLayoutClass(msg.data?.layoutMode);
         if (validPages(msg.data?.gridPages) && JSON.stringify(msg.data.gridPages) !== prevPages && !state.editMode) {
@@ -1118,8 +1497,6 @@ function connectWs() {
           state.activePage = msg.data.defaultPage;
         }
         refreshStatus().catch(() => {});
-      } else if (['hardware', 'macros', 'geometry', 'sonora'].includes(msg.type)) {
-        refreshStatus({ soft: true }).catch(() => {});
       }
     } catch {}
   };
@@ -1132,7 +1509,7 @@ function connectWs() {
   };
 }
 
-/* ---------------- Clocks, timers & animation loop ---------------- */
+/* ---------------- Clocks, timers & demand-driven animation loop ---------------- */
 
 function tickSecond() {
   const now = new Date();
@@ -1166,15 +1543,37 @@ function tickSecond() {
 tickSecond();
 setInterval(tickSecond, 1000);
 
-// Weather / calendar / AQI / feeds refresh in the background on the server
-setInterval(() => { if (!renderHeld() && !state.editMode && !document.hidden) refreshStatus({ soft: true }).catch(() => {}); }, 30000);
+// Weather / calendar / AQI / feeds push over WS; keep a gentle 90s fallback resync
+setInterval(() => {
+  if (!renderHeld() && !state.editMode && !document.hidden) refreshStatus({ soft: true }).catch(() => {});
+}, 90000);
 
 let lastFrameAt = 0;
-function animLoop(now) {
-  requestAnimationFrame(animLoop);
-  if (document.hidden) return;
+let animRafId = null;
+
+function needsAnimation() {
+  if (document.hidden) return false;
   const pwr = state.snapshot?.hardware?.readable?.powerMode;
-  if (pwr && pwr !== 'on') return;
+  if (pwr && pwr !== 'on') return false;
+  if (state.screensaverOn) return !usePhotoScene();
+  if (!ambientOverlay.classList.contains('hidden')) return true;
+  if (state.snapshot?.performance?.gameLeanActive) return false;
+  return Boolean(document.querySelector('[data-passive-viz]')) || deskNeedsAnim() || extraNeedsAnim();
+}
+
+function ensureAnimLoop() {
+  if (needsAnimation()) {
+    if (animRafId === null) animRafId = requestAnimationFrame(animLoop);
+  } else if (animRafId !== null) {
+    cancelAnimationFrame(animRafId);
+    animRafId = null;
+  }
+}
+
+function animLoop(now) {
+  animRafId = null;
+  if (!needsAnimation()) return;
+  animRafId = requestAnimationFrame(animLoop);
   if (PREVIEW && now - lastFrameAt < 66) return;
   lastFrameAt = now;
   const nowSec = now / 1000;
@@ -1199,15 +1598,21 @@ function animLoop(now) {
     });
   } catch {}
 }
-requestAnimationFrame(animLoop);
+
+document.addEventListener('visibilitychange', ensureAnimLoop);
+window.__edgeStudioDiag = () => ({ animRunning: animRafId !== null, activePage: state.activePage, editMode: state.editMode });
+ensureAnimLoop();
 
 if (window.xeneonShell?.onToggleTouchLock) {
-  window.xeneonShell.onToggleTouchLock(() => lockOverlay.classList.toggle('hidden'));
+  window.xeneonShell.onToggleTouchLock(() => {
+    lockOverlay.classList.toggle('hidden');
+    syncBackgroundInert();
+    ensureAnimLoop();
+  });
 }
 
 /* ---------------- Screensaver, page rotation, swipe & keyboard ---------------- */
 
-const ssOverlay = document.getElementById('screensaverOverlay');
 const ssPhotos = [document.getElementById('ssPhotoA'), document.getElementById('ssPhotoB')];
 const ss = { photoIdx: -1, photoSwapAt: 0, front: 0, savedScene: null };
 
@@ -1250,6 +1655,8 @@ function startScreensaver() {
   }
   updateScreensaverInfo(new Date());
   ssOverlay.classList.remove('hidden');
+  syncBackgroundInert();
+  ensureAnimLoop();
 }
 
 function stopScreensaver() {
@@ -1260,6 +1667,8 @@ function stopScreensaver() {
   if (ss.savedScene) ambientArt.setScene(ss.savedScene);
   ss.savedScene = null;
   state.lastActivity = Date.now();
+  syncBackgroundInert();
+  ensureAnimLoop();
 }
 
 function updateScreensaverInfo(now) {
@@ -1334,9 +1743,12 @@ document.addEventListener('keydown', (e) => {
   if (state.screensaverOn) { stopScreensaver(); e.preventDefault(); return; }
   const k = e.key;
   if (k === 'Escape') {
-    if (!galleryOverlay.classList.contains('hidden')) galleryOverlay.classList.add('hidden');
-    else if (!ambientOverlay.classList.contains('hidden')) ambientOverlay.classList.add('hidden');
-    else if (state.editMode) setEditMode(false);
+    if (!galleryOverlay.classList.contains('hidden')) closeGallery();
+    else if (!ambientOverlay.classList.contains('hidden')) {
+      ambientOverlay.classList.add('hidden');
+      syncBackgroundInert();
+      ensureAnimLoop();
+    } else if (state.editMode) setEditMode(false);
     return;
   }
   if (overlaysOpen()) return;
@@ -1381,6 +1793,7 @@ document.addEventListener('focusout', () => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && isTextField(e.target)) {
+    if (e.target === editPageNameInput) closeRenameForm();
     e.target.blur();
     window.xeneonShell?.setKeyboardMode?.(false);
   }
